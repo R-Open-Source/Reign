@@ -185,7 +185,7 @@ pub(super) fn shell(session: &Session, title: &str, main: Html) -> Html {
             header.bar{div.wrap{
                 (brand())
                 nav{
-                    @for (path,label) in [("/","我的账号"),("/admin/users","用户管理"),("/admin/services","服务中心"),("/admin/modules","Wasm 模块")]{
+                    @for (path,label) in [("/","我的账号"),("/admin/users","用户管理"),("/admin/services","服务中心"),("/admin/data","数据与配置"),("/admin/logs","日志中心"),("/admin/audit","审计记录"),("/admin/modules","Wasm 模块")]{
                         @if path=="/"||session.user.admin{a.active[title==label] href=(path){(label)}}
                     }
                 }

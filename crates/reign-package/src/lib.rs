@@ -1,4 +1,7 @@
 //! Signed, immutable service releases. No installer hooks or archive extraction.
+mod resources;
+pub use resources::*;
+
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ring::signature::{self, Ed25519KeyPair, KeyPair};
@@ -100,7 +103,15 @@ pub struct Manifest {
     pub kind: String,
     pub route_major: u16,
     pub api_major: u16,
-    pub storage: String,
+    pub storage: Storage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<Database>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logging: Option<Logging>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<Audit>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config: BTreeMap<String, Setting>,
     pub isolation: String,
     pub min_reign: Version,
     pub data_version: u32,
@@ -132,8 +143,39 @@ impl Description {
         &self.manifest.service_id
     }
     fn validate(&self) -> Result<()> {
-        let m = &self.manifest;
-        let id = self.id();
+        ensure!(
+            matches!(
+                self.platform.as_str(),
+                "linux-amd64" | "linux-arm64" | "macos-arm64" | "macos-amd64"
+            ),
+            "目标平台无效"
+        );
+        self.manifest.validate_clients(&self.clients)
+    }
+}
+
+/// Validate the two signed inputs without a binary or signing key. This never
+/// grants trust, checks the payload or approves an installation.
+pub fn check_manifests(manifest: &[u8], client_file: &[u8]) -> Result<(Manifest, Vec<Client>)> {
+    let (manifest, clients) = parse_manifests(manifest, client_file)?;
+    manifest.validate_clients(&clients)?;
+    Ok((manifest, clients))
+}
+fn parse_manifests(manifest: &[u8], client_file: &[u8]) -> Result<(Manifest, Vec<Client>)> {
+    ensure!(
+        manifest.len() <= 65536 && client_file.len() <= 65536,
+        "清单大小超过 64 KiB"
+    );
+    let clients: Clients = toml::from_str(std::str::from_utf8(client_file)?)
+        .map_err(|_| anyhow::anyhow!("客户端清单无法解析"))?;
+    let manifest = toml::from_str(std::str::from_utf8(manifest)?)
+        .map_err(|_| anyhow::anyhow!("服务清单无法解析"))?;
+    Ok((manifest, clients.clients))
+}
+impl Manifest {
+    fn validate_clients(&self, clients: &[Client]) -> Result<()> {
+        let m = self;
+        let id = m.service_id.as_str();
         ensure!(
             valid_id(id)
                 && valid_id(&m.app_id)
@@ -143,23 +185,17 @@ impl Description {
             "服务或应用 ID 无效"
         );
         ensure!(
-            m.manifest_version == 1 && m.route_major == 1 && m.api_major > 0 && m.kind == "service",
+            matches!(m.manifest_version, 1 | 2)
+                && m.route_major == 1
+                && m.api_major > 0
+                && m.kind == "service",
             "不兼容的清单、服务类型或协议版本"
         );
         ensure!(
-            valid_name(&m.name)
-                && m.isolation == "personal"
-                && matches!(m.storage.as_str(), "service" | "none")
-                && m.data_version > 0,
+            valid_name(&m.name) && m.isolation == "personal" && m.data_version > 0,
             "仅支持个人空间的受管服务"
         );
-        ensure!(
-            matches!(
-                self.platform.as_str(),
-                "linux-amd64" | "linux-arm64" | "macos-arm64" | "macos-amd64"
-            ),
-            "目标平台无效"
-        );
+        m.validate_resources()?;
         let mut caps = BTreeSet::new();
         ensure!(
             (1..=64).contains(&m.capabilities.len()) && (1..=128).contains(&m.operations.len()),
@@ -208,12 +244,9 @@ impl Description {
                 );
             }
         }
-        ensure!(
-            (1..=32).contains(&self.clients.len()),
-            "需登记 1 至 32 个客户端"
-        );
+        ensure!((1..=32).contains(&clients.len()), "需登记 1 至 32 个客户端");
         let mut ids = BTreeSet::new();
-        for c in &self.clients {
+        for c in clients {
             ensure!(
                 ids.insert(&c.id)
                     && valid_id(&c.id)
@@ -326,12 +359,10 @@ pub fn unpack(bytes: &[u8], keys: &[String]) -> Result<Package> {
     let client_file = files.remove("clients.toml").context("缺少 clients.toml")?;
     let executable = files.remove("bin/server").context("缺少 bin/server")?;
     let platform = String::from_utf8(files.remove("platform").context("缺少平台信息")?)?;
-    let clients: Clients = toml::from_str(std::str::from_utf8(&client_file)?)
-        .map_err(|_| anyhow::anyhow!("客户端清单无法解析"))?;
+    let (parsed, clients) = parse_manifests(&manifest, &client_file)?;
     let info = Description {
-        manifest: toml::from_str(std::str::from_utf8(&manifest)?)
-            .map_err(|_| anyhow::anyhow!("服务清单无法解析"))?,
-        clients: clients.clients,
+        manifest: parsed,
+        clients,
         requires_loader: inspect_program(&platform, &executable)?,
         package_bytes: bytes.len() as u64,
         platform,

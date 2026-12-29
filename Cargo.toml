@@ -15,13 +15,14 @@ exclude = ["vendor/route-sdk"]
 resolver = "3"
 
 [workspace.package]
-version = "0.3.0-pre.1"
+version = "0.4.0-pre.1"
 license = "AGPL-3.0-only"
 repository = "https://github.com/R-Open-Source/Reign"
 edition = "2024"
 rust-version = "1.91"
 
 [workspace.dependencies]
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 anyhow = "1"
 axum = "0.8"
 route = { package = "route-sdk", version = "=1.0.0-pre.2", path = "vendor/route-sdk" }
@@ -71,7 +72,8 @@ maud = { version = "0.28", features = ["axum"] }
 rand = "0.9"
 reign-module.workspace = true
 rpassword = "8"
-rusqlite = { version = "0.44", features = ["bundled"] }
+ring = "0.17"
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -81,8 +83,9 @@ toml = "1"
 url.workspace = true
 wasmi = { version = "2.0.6", default-features = false, features = ["std", "stable", "validate", "auto-dispatch"] }
 
-[dev-dependencies]
 tempfile = "3"
+
+[dev-dependencies]
 wat = "1"
 
 [profile.dev.package.argon2]

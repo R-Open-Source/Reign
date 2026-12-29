@@ -16,6 +16,11 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// 只校验 service.toml 和 clients.toml，无需签名密钥或已编译程序
+    Check {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
     /// 创建发布私钥并显示用于配置 Reign 的公钥
     Keygen {
         #[arg(long)]
@@ -64,6 +69,21 @@ fn write(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
 }
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::Check { dir } => {
+            let (m, clients) = check_manifests(
+                &fs::read(dir.join("service.toml"))?,
+                &fs::read(dir.join("clients.toml"))?,
+            )?;
+            println!(
+                "{} {} · 清单 v{} · {} 个操作 · {} 个客户端 · {} 项配置",
+                m.service_id,
+                m.release,
+                m.manifest_version,
+                m.operations.len(),
+                clients.len(),
+                m.config.len()
+            );
+        }
         Command::Keygen { key } => {
             let bytes = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
                 .map_err(|_| anyhow::anyhow!("无法生成签名密钥"))?;

@@ -1,3 +1,5 @@
+mod data;
+mod history;
 mod services;
 mod views;
 pub use views::{consent, device_input, login_form, message};
@@ -23,6 +25,17 @@ const SESSION_AGE: u32 = 12 * 3600;
 pub fn router() -> Router<Shared> {
     Router::new()
         .merge(services::router())
+        .merge(data::router())
+        .merge(history::router())
+        .route(
+            "/resources.js",
+            get(async || {
+                (
+                    [(CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("resources.js"),
+                )
+            }),
+        )
         .route("/", get(home))
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
@@ -62,7 +75,14 @@ fn safe_next(next: &str) -> &str {
         && uri.authority().is_none()
         && matches!(
             uri.path(),
-            "/oauth/authorize" | "/device" | "/admin/users" | "/admin/modules" | "/admin/services"
+            "/oauth/authorize"
+                | "/device"
+                | "/admin/users"
+                | "/admin/modules"
+                | "/admin/services"
+                | "/admin/data"
+                | "/admin/logs"
+                | "/admin/audit"
         )
         && next.starts_with('/')
         && !next.contains('\\')
@@ -117,8 +137,14 @@ async fn login(
             Ok(db
                 .query_row(
                     "SELECT id,password_hash FROM users WHERE username=?1 AND active",
-                    [username],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    [&username],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            username.clone(),
+                        ))
+                    },
                 )
                 .optional()?)
         })
@@ -127,6 +153,12 @@ async fn login(
         .verify(form.password, row.as_ref().map(|r| r.1.clone()))
         .await?
     {
+        app.db
+            .write(|tx| {
+                crate::audit::record(tx, "anonymous", "reign", "account.login", "denied", "")?;
+                Ok(())
+            })
+            .await?;
         let mut res = login_form(
             &app,
             &headers,
@@ -136,7 +168,7 @@ async fn login(
         *res.status_mut() = StatusCode::UNAUTHORIZED;
         return Ok(res);
     }
-    let (id, password) = row.ok_or_else(Error::forbidden)?;
+    let (id, password, actor) = row.ok_or_else(Error::forbidden)?;
     let session = secret();
     let hash = digest(&session);
     let old = app.cookie(&headers, "session").map(digest);
@@ -151,6 +183,7 @@ async fn login(
             if count != 1 {
                 return Err(Error::forbidden());
             }
+            crate::audit::record(tx, &actor, "reign", "account.login", "success", "")?;
             Ok(())
         })
         .await?;
@@ -173,7 +206,16 @@ async fn logout(
     let session = app.require(&headers, &form.csrf, false).await?;
     app.db
         .write(move |tx| {
+            session.check(tx)?;
             tx.execute("DELETE FROM sessions WHERE hash=?1", [session.hash])?;
+            crate::audit::record(
+                tx,
+                &session.user.username,
+                "reign",
+                "account.logout",
+                "success",
+                "",
+            )?;
             Ok(())
         })
         .await?;
@@ -232,6 +274,14 @@ async fn password(
                 "UPDATE users SET password_hash=?1 WHERE id=?2",
                 params![hash, session.user.id],
             )?;
+            crate::audit::record(
+                tx,
+                &session.user.username,
+                "reign",
+                "account.password",
+                "success",
+                "",
+            )?;
             Ok(())
         })
         .await?;
@@ -288,10 +338,23 @@ async fn revoke(
     app.db
         .write(move |tx| {
             session.check(tx)?;
-            tx.execute(
-                "DELETE FROM grants WHERE id=?1 AND user_id=?2",
-                params![form.grant, session.user.id],
-            )?;
+            let target: Option<String> = tx
+                .query_row(
+                    "DELETE FROM grants WHERE id=?1 AND user_id=?2 RETURNING client_id",
+                    params![form.grant, session.user.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(client) = target {
+                crate::audit::record(
+                    tx,
+                    &session.user.username,
+                    "reign",
+                    "grant.revoke",
+                    "success",
+                    &client,
+                )?;
+            }
             Ok(())
         })
         .await?;
@@ -375,6 +438,18 @@ async fn create_user(
             if inserted != 1 {
                 return Err(Error::bad("用户名已存在。"));
             }
+            crate::audit::record(
+                tx,
+                &session.user.username,
+                "reign",
+                if admin {
+                    "admin.create"
+                } else {
+                    "member.create"
+                },
+                "success",
+                &username,
+            )?;
             Ok(())
         })
         .await?;
@@ -407,9 +482,20 @@ async fn access(
     app.db
         .write(move |tx| {
             session.check(tx)?;
-            if tx.execute(sql, [form.user_id])? != 1 {
-                return Err(Error::bad("用户不存在或状态已变化，请刷新页面。"));
-            }
+            let target: String = tx
+                .query_row(&format!("{sql} RETURNING username"), [form.user_id], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .ok_or_else(|| Error::bad("用户不存在或状态已变化，请刷新页面。"))?;
+            crate::audit::record(
+                tx,
+                &session.user.username,
+                "reign",
+                &format!("user.{}", form.action),
+                "success",
+                &target,
+            )?;
             Ok(())
         })
         .await?;

@@ -2,7 +2,7 @@
 
 R Open Source 的统一账号与服务端框架。部署一个 Reign 容器，在「服务中心」安装、更新和停用各软件的服务端。每个软件仍在自己的仓库发版。安装新版本无需改 Compose、增加业务端口或重启 Reign。
 
-当前为预发布版 [0.3.0-pre.1](https://github.com/R-Open-Source/Reign/releases/tag/v0.3.0-pre.1)，使用 Rust、SQLite 和 Route/1。提供 Linux amd64 和 arm64 镜像构建。原生服务以受管进程运行，小型模块还可使用 Wasm。
+当前为预发布版 [0.4.0-pre.1](https://github.com/R-Open-Source/Reign/releases/tag/v0.4.0-pre.1)，使用 Rust、SQLite 和 Route/1。提供 Linux amd64 和 arm64 镜像构建。原生服务以受管进程运行，小型模块还可使用 Wasm。
 
 ## 私有部署
 
@@ -32,7 +32,7 @@ docker compose -f compose.yaml -f compose.build.yaml build
 cargo build --release --locked -p reign-portal -p reign-client -p reign-package --bins
 ```
 
-使用[预发布下载](https://github.com/R-Open-Source/Reign/releases/tag/v0.3.0-pre.1)中的离线包时，解压后进入包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录，执行 `docker load -i ../reign-0.3.0-pre.1-linux-amd64.tar`，ARM64 主机换用 `arm64`。本机可使用与设备匹配的预编译工具。下文的 `./target/release/` 路径换成工具包的 `./bin/` 即可。
+使用[预发布下载](https://github.com/R-Open-Source/Reign/releases/tag/v0.4.0-pre.1)中的离线包时，解压后进入包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录，执行 `docker load -i ../reign-0.4.0-pre.1-linux-amd64.tar`，ARM64 主机换用 `arm64`。本机可使用与设备匹配的预编译工具。下文的 `./target/release/` 路径换成工具包的 `./bin/` 即可。
 
 ### 2. 启动一个实例
 
@@ -62,7 +62,12 @@ docker compose exec -T reign /reign portal-create workstation \
 | 我的账号 | 查看和撤销应用授权、输入设备码、修改密码 |
 | 用户管理 | 创建账号、调整角色、停用和恢复用户 |
 | 服务中心 | 检查签名目录、导入签名包、批准权限、更新、回滚、停用和卸载 |
+| 数据与配置 | 查看 SQLite、文件和缓存占用，编辑类型化配置，创建和恢复服务备份 |
+| 日志中心 | 按服务、时间、级别和请求 ID 查日志，下载诊断包，调整保留策略 |
+| 审计记录 | 核对账号、授权和服务操作，按请求关联业务审计并导出 |
 | Wasm 模块 | 查看模块和客户端，重新加载本地模块 |
+
+服务恢复点保存在原卷中。升级前请按[备份与恢复手册](docs/recovery.md)创建卷外备份。整卷恢复只写空卷，会撤销旧登录和入口。
 
 ### 4. 验证客户端登录
 
@@ -76,6 +81,8 @@ docker compose exec -T reign /reign portal-create workstation \
 示例读取用户身份，轮换刷新令牌，然后撤销本次授权。业务请求使用 Route。旧的 HTTP 身份和模块接口已移除。
 
 ## 如何接入一个软件
+
+新项目先看[统一接入规范 v2](docs/integration.md)。各产品在自己的仓库中维护业务程序和迁移，声明需要的 SQLite、文件、缓存、配置、日志与业务审计。可先运行 `reign-pack check --dir server` 校验清单，无需签名密钥。
 
 - [原生服务接入与发布](docs/services.md)介绍服务清单、自动登记 OAuth 客户端、签名包、升级和失败恢复。[relay-lab](examples/relay-lab) 是测试用服务，覆盖存储、双向流和不解析内容的二进制转发。
 - [客户端授权与 Route 调用](docs/oauth.md)介绍浏览器回调、设备码、权限、令牌轮换和长连接续期。

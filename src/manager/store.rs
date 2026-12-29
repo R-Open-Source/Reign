@@ -1,4 +1,4 @@
-use super::{Manager, Record};
+use super::{Manager, Record, resources};
 use anyhow::{Context, Result, ensure};
 use reign_package::{Description, MAX_PACKAGE, Package, hash, unpack};
 use std::{
@@ -8,7 +8,9 @@ use std::{
 };
 
 pub fn prepare(root: &Path) -> Result<()> {
-    for dir in ["", "packages", "services", "staging"] {
+    for dir in [
+        "", "packages", "services", "staging", "logs", "cache", "backups", "work",
+    ] {
         let path = root.join(dir);
         ensure!(!path.is_symlink(), "服务目录不能是符号链接");
         let mut builder = fs::DirBuilder::new();
@@ -48,7 +50,7 @@ pub fn read_package(path: &Path, keys: &[String]) -> Result<Package> {
         .read_to_end(&mut bytes)?;
     unpack(&bytes, keys)
 }
-pub fn program(root: &Path, d: &Description, keys: &[String]) -> Result<PathBuf> {
+pub fn check_package(root: &Path, d: &Description, keys: &[String]) -> Result<Package> {
     ensure!(is_digest(&d.digest), "摘要格式无效");
     let dir = root.join("packages").join(&d.digest);
     ensure!(!dir.is_symlink(), "制品目录无效");
@@ -58,7 +60,11 @@ pub fn program(root: &Path, d: &Description, keys: &[String]) -> Result<PathBuf>
             && serde_json::to_vec(&checked.info)? == serde_json::to_vec(d)?,
         "制品与批准记录不一致"
     );
-    let file = dir.join("server");
+    Ok(checked)
+}
+pub fn program(root: &Path, d: &Description, keys: &[String]) -> Result<PathBuf> {
+    let checked = check_package(root, d, keys)?;
+    let file = root.join("packages").join(&d.digest).join("server");
     if file.exists() {
         let meta = file.symlink_metadata()?;
         ensure!(
@@ -85,35 +91,159 @@ pub fn data_path(root: &Path, record: &Record) -> Result<PathBuf> {
     );
     Ok(data)
 }
-fn snapshot(src: &Path, dest: &Path, depth: u32) -> Result<()> {
+#[derive(Clone, Copy, Default)]
+pub struct Sizes {
+    pub database: u64,
+    pub files: u64,
+    pub other: u64,
+}
+impl Sizes {
+    pub fn total(self) -> u64 {
+        self.database + self.files + self.other
+    }
+}
+
+pub fn measure(dir: &Path) -> Result<Sizes> {
+    let mut totals = Sizes::default();
+    walk(dir, dir, 0, &mut |p, relative, is_dir| {
+        if is_dir {
+            return Ok(());
+        }
+        let n = p.symlink_metadata()?.len();
+        if relative.starts_with("database") {
+            totals.database += n
+        } else if relative.starts_with("files") {
+            totals.files += n
+        } else {
+            totals.other += n
+        }
+        Ok(())
+    })?;
+    Ok(totals)
+}
+fn walk(
+    base: &Path,
+    src: &Path,
+    depth: u32,
+    f: &mut impl FnMut(&Path, &Path, bool) -> Result<()>,
+) -> Result<()> {
     ensure!(
-        depth < 64 && src.is_dir() && !src.is_symlink(),
+        depth < 64 && src.symlink_metadata()?.is_dir(),
         "数据目录异常"
     );
-    fs::create_dir(dest)?;
+    let mut entries = fs::read_dir(src)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            f(&path, path.strip_prefix(base)?, true)?;
+            walk(base, &path, depth + 1, f)?;
+        } else {
+            ensure!(
+                entry.file_type()?.is_file(),
+                "数据目录只能包含普通文件和目录"
+            );
+            f(&path, path.strip_prefix(base)?, false)?;
+        }
+    }
+    Ok(())
+}
+/// Hash a stable snapshot, framing each relative name and file length.
+pub fn tree_digest(dir: &Path) -> Result<(String, u64)> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let mut total = 0u64;
+    walk(dir, dir, 0, &mut |path, relative, is_dir| {
+        let name = relative.to_str().context("备份路径必须是 UTF-8")?;
+        digest.update([u8::from(is_dir)]);
+        digest.update((name.len() as u64).to_be_bytes());
+        digest.update(name.as_bytes());
+        if is_dir {
+            return Ok(());
+        }
+        let mut file = fs::File::open(path)?;
+        let n = file.metadata()?.len();
+        digest.update(n.to_be_bytes());
+        ensure!(
+            std::io::copy(&mut file, &mut digest)? == n,
+            "备份期间文件发生变化"
+        );
+        total = total.checked_add(n).context("数据大小溢出")?;
+        Ok(())
+    })?;
+    Ok((format!("{:x}", digest.finalize()), total))
+}
+
+/// Snapshot only after the old process has exited. The managed files API
+/// replaces entire objects atomically. Writable or legacy files are copied.
+pub fn snapshot(src: &Path, dest: &Path, link_files: bool) -> Result<()> {
+    copy_tree(src, dest, 0, false, link_files)
+}
+fn copy_tree(src: &Path, dest: &Path, depth: u32, objects: bool, link_files: bool) -> Result<()> {
+    ensure!(
+        depth < 64 && src.symlink_metadata()?.is_dir(),
+        "数据目录异常"
+    );
+    resources::directory(dest, true)?;
     for e in fs::read_dir(src)? {
         let e = e?;
-        let p = dest.join(e.file_name());
+        let name = e.file_name();
+        let path = dest.join(&name);
         if e.file_type()?.is_dir() {
-            snapshot(&e.path(), &p, depth + 1)?;
+            let files = objects || (link_files && depth == 0 && name == "files");
+            copy_tree(&e.path(), &path, depth + 1, files, link_files)?;
         } else {
             ensure!(e.file_type()?.is_file(), "数据目录只能包含普通文件和目录");
-            fs::copy(e.path(), &p)?;
-            fs::File::open(&p)?.sync_all()?;
+            if objects && name.to_string_lossy().starts_with(".reign-staging-") {
+                continue;
+            }
+            if objects
+                && e.metadata()?.permissions().readonly()
+                && fs::hard_link(e.path(), &path).is_ok()
+            {
+                continue;
+            }
+            ensure!(!path.try_exists()? && !path.is_symlink(), "目标文件已存在");
+            fs::copy(e.path(), &path)?;
+            fs::File::open(&path)?.sync_all()?;
         }
     }
     fs::File::open(dest)?.sync_all()?;
     Ok(())
 }
+
+pub fn check_data(src: &Path, record: &Record) -> Result<()> {
+    resources::directory(src, false)?;
+    let m = &record.active.manifest;
+    if let Some(v) = m.schema() {
+        resources::check_schema(src, v)?;
+    }
+    if m.file_policy().files {
+        resources::directory(&src.join("files"), false)?;
+    }
+    Ok(())
+}
 pub fn stage_data(root: &Path, old: Option<&Record>, new: &Record) -> Result<()> {
     let dest = data_path(root, new)?;
-    fs::create_dir_all(dest.parent().unwrap())?;
+    directory_parent(&dest)?;
     if let Some(prev) = old {
-        snapshot(&data_path(root, prev)?, &dest, 0).context("无法创建一致性数据副本")?;
+        let src = data_path(root, prev)?;
+        check_data(&src, prev)?;
+        snapshot(&src, &dest, prev.active.manifest.file_policy().files)
+            .context("无法创建一致性数据副本")?;
     } else {
-        fs::create_dir(&dest)?;
+        resources::directory(&dest, true)?;
     }
+    resources::provision(root, &dest, &new.active.manifest, resources::Mode::Create)?;
     fs::File::open(dest.parent().unwrap())?.sync_all()?;
+    Ok(())
+}
+pub fn directory_parent(dest: &Path) -> Result<()> {
+    resources::directory(dest.parent().context("缺少数据目录")?, true)?;
+    ensure!(
+        !dest.try_exists()? && !dest.is_symlink(),
+        "目标数据目录已存在"
+    );
     Ok(())
 }
 pub fn promote(root: &Path, d: &Description, staged: &Path) -> Result<()> {
@@ -147,6 +277,18 @@ impl Manager {
             let e = e?;
             let name = e.file_name().to_string_lossy().into_owned();
             if is_digest(&name) && e.file_type()?.is_dir() && !keep.contains(&name) {
+                fs::remove_dir_all(e.path())?;
+            }
+        }
+        for e in fs::read_dir(self.root.join("work"))? {
+            let e = e?;
+            let name = e.file_name();
+            if name
+                .to_str()
+                .and_then(|s| s.strip_prefix("instance-"))
+                .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+                && e.file_type()?.is_dir()
+            {
                 fs::remove_dir_all(e.path())?;
             }
         }
@@ -258,7 +400,7 @@ mod tests {
         fs::write(&outside, "private")?;
         std::os::unix::fs::symlink(outside, src.join("link"))?;
         let dest = temp.path().join("dest");
-        assert!(snapshot(&src, &dest, 0).is_err());
+        assert!(snapshot(&src, &dest, false).is_err());
         assert!(!dest.join("link").exists());
         Ok(())
     }

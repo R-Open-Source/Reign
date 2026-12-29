@@ -46,6 +46,7 @@ impl Gateway {
         let bootstrap = Bootstrap {
             registration: expected.clone(),
             data_dir,
+            resources: None,
             address: self.internal_addr,
             server_ca: B64.encode(self.private.cert.as_ref()),
             client_cert: B64.encode(&cert),
@@ -75,9 +76,11 @@ impl Gateway {
 pub struct Channel {
     expected: Mutex<Option<Pending>>,
     registered: tokio::sync::Notify,
+    identity: std::sync::OnceLock<Registration>,
     epoch: std::sync::atomic::AtomicU64,
 }
 pub struct RegistrationHost {
+    pub app: std::sync::Weak<crate::App>,
     pub pending: Arc<Mutex<HashMap<Vec<u8>, Pending>>>,
     pub channel: Channel,
 }
@@ -105,7 +108,15 @@ impl Host for RegistrationHost {
         Ok(Principal::new(id, secret(), u32::MAX))
     }
     async fn authorize(&self, session: &SessionInfo, o: &route::Open) -> route::Result<Admission> {
-        let mut expected = reign_service::core("instances.register");
+        let business = o.operation == "instances.audit";
+        if business && (self.channel.identity.get().is_none() || !session.leases.ready()) {
+            return Err(Code::Forbidden);
+        }
+        let mut expected = reign_service::core(if business {
+            "instances.audit"
+        } else {
+            "instances.register"
+        });
         expected.budget_ms = o.budget_ms;
         if *o != expected
             || session.role != Role::Service
@@ -120,6 +131,47 @@ impl Host for RegistrationHost {
     }
     async fn dispatch(&self, call: Call, s: &mut Stream) -> route::Result<()> {
         let buf = s.recv().await?.ok_or(Code::InvalidArgument)?;
+        if call.open.operation == "instances.audit" {
+            if s.recv().await?.is_some() {
+                return Err(Code::InvalidArgument);
+            }
+            let event: reign_service::AuditEvent =
+                serde_json::from_slice(&buf).map_err(|_| Code::InvalidArgument)?;
+            if !event.valid() {
+                return Err(Code::InvalidArgument);
+            }
+            let app = self.app.upgrade().ok_or(Code::Unavailable)?;
+            let reg = self.channel.identity.get().ok_or(Code::Forbidden)?;
+            let running = app.managed.acquire(&reg.service_id)?;
+            if running.live.origin.instance != reg.instance_id
+                || !running
+                    .record
+                    .active
+                    .manifest
+                    .audit
+                    .as_ref()
+                    .is_some_and(|a| a.enabled)
+            {
+                return Err(Code::Forbidden);
+            }
+            let (user, operation) = running
+                .live
+                .requests
+                .lock()
+                .unwrap()
+                .get(&event.request_id)
+                .cloned()
+                .ok_or(Code::Forbidden)?;
+            let service = reg.service_id.clone();
+            app.db
+                .write(move |tx| {
+                    crate::audit::business(tx, &user, &service, &operation, &event)?;
+                    Ok(())
+                })
+                .await
+                .map_err(|_| Code::Internal)?;
+            return s.send(br#"{"ok":true}"#.to_vec()).await;
+        }
         let req: Registration = serde_json::from_slice(&buf).map_err(|_| Code::InvalidArgument)?;
         if s.recv().await?.is_some() {
             return Err(Code::InvalidArgument);
@@ -187,6 +239,10 @@ impl RegistrationHost {
             .unwrap()
             .take()
             .context("启动许可已过期")?;
+        self.channel
+            .identity
+            .set(pending.expected.clone())
+            .map_err(|_| anyhow::anyhow!("重复注册"))?;
         pending
             .tx
             .send((

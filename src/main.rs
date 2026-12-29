@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
 
+mod archive;
+mod audit;
 mod auth;
 mod config;
 mod db;
 mod error;
 mod gateway;
+mod journal;
 mod manager;
 mod modules;
 mod oauth;
@@ -70,6 +73,21 @@ enum Action {
     PortalList,
     /// 禁用指定设备的入口和当前连接
     PortalRevoke { name: String },
+    /// 停服后将账号、服务、配置、审计与恢复点备份到新目录
+    Backup {
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// 校验离线备份，不修改原卷
+    VerifyBackup {
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// 将离线备份恢复到未初始化的数据卷并撤销旧登录及设备入口
+    Restore {
+        #[arg(long)]
+        input: PathBuf,
+    },
     /// 检查配置和所有模块，不打开数据库
     Check,
     /// 检查运行中的 HTTP 服务和数据库
@@ -80,6 +98,8 @@ enum Action {
 
 struct App {
     managed: manager::Manager,
+    logs: journal::Journal,
+    audit_reader: Db,
     gateway: gateway::Gateway,
     shutdown: route::CancellationToken,
     cfg: Config,
@@ -158,6 +178,20 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
+    if let Action::VerifyBackup { input } = &args.action {
+        return archive::verify(&cfg, input);
+    }
+    let _locks = archive::lock(
+        &cfg,
+        matches!(args.action, Action::Backup { .. } | Action::Restore { .. }),
+        matches!(args.action, Action::Serve),
+    )?;
+    match &args.action {
+        Action::Backup { output } => return archive::backup(&cfg, output),
+        Action::Restore { input } => return archive::restore(&cfg, input),
+        _ => {}
+    }
+    archive::check_volume(&cfg)?;
     let db = Db::open(&cfg.database)?;
     let initialized = db
         .run(|conn| {
@@ -195,6 +229,18 @@ async fn main() -> Result<()> {
                 if count == 0 {
                     return Err(Error::bad("已初始化或指定的用户不存在。"));
                 }
+                audit::record(
+                    tx,
+                    "cli",
+                    "reign",
+                    if init {
+                        "account.init"
+                    } else {
+                        "account.reset"
+                    },
+                    "success",
+                    &name,
+                )?;
                 Ok(())
             })
             .await
@@ -216,7 +262,11 @@ async fn main() -> Result<()> {
             ensure!(initialized, "请先运行 reign init 创建首位管理员");
             serve(cfg, db).await
         }
-        Action::Check | Action::Health => unreachable!(),
+        Action::Check
+        | Action::Health
+        | Action::Backup { .. }
+        | Action::Restore { .. }
+        | Action::VerifyBackup { .. } => unreachable!(),
     }
 }
 
@@ -239,7 +289,11 @@ async fn serve(cfg: Config, db: Db) -> Result<()> {
         "受管服务与 Wasm 模块 ID 冲突"
     );
     let (gateway, public, private) = gateway::Gateway::bind(&cfg, &db).await?;
+    let logs = journal::Journal::open(&managed.root, &db, &managed.views()).await?;
+    logs.send(journal::Origin::host().line("host", reign_package::Level::Info, "Reign 已启动"));
     let state = Arc::new(App {
+        audit_reader: Db::reader(&cfg.database)?,
+        logs,
         managed,
         gateway,
         shutdown: route::CancellationToken::new(),
@@ -289,6 +343,12 @@ async fn serve(cfg: Config, db: Db) -> Result<()> {
     .await;
     state.shutdown.cancel();
     supervisor.await?;
+    state.logs.send(journal::Origin::host().line(
+        "host",
+        reign_package::Level::Info,
+        "Reign 已停止",
+    ));
+    state.logs.flush().await;
     server?;
     ensure!(state.gateway.healthy(), "Route 服务异常退出");
     Ok(())

@@ -3,6 +3,20 @@
 
 //! Native service SDK. Startup identity is supplied once on the child's stdin.
 //! A service only exposes reverse Route calls, never a listening HTTP socket.
+#[cfg(all(doctest, feature = "sqlite"))]
+#[doc = include_str!("../../../docs/integration.md")]
+mod integration_examples {}
+#[cfg(feature = "sqlite")]
+mod database;
+mod files;
+mod resources;
+#[cfg(feature = "sqlite")]
+pub use database::{Migration, ServiceDb};
+pub use files::FileStore;
+pub use resources::*;
+#[cfg(feature = "sqlite")]
+pub use rusqlite;
+
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 pub use route;
@@ -39,6 +53,8 @@ pub struct Bootstrap {
     pub registration: Registration,
     pub address: SocketAddr,
     pub data_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Resources>,
     pub server_ca: String,
     pub client_cert: String,
     pub client_key: String,
@@ -86,6 +102,10 @@ impl Bootstrap {
             "invalid lease interval"
         );
         connection.leases().bind_instance(&grant.registration_id)?;
+        let connection = Arc::new(connection);
+        if let Some(resources) = &self.resources {
+            let _ = resources.channel.set(Arc::downgrade(&connection));
+        }
         renew(connection, grant).await
     }
 }
@@ -100,7 +120,7 @@ pub fn core(operation: &str) -> Open {
         5000,
     )
 }
-async fn renew(conn: Connection, reg: Registered) -> Result<()> {
+async fn renew(conn: Arc<Connection>, reg: Registered) -> Result<()> {
     let mut timer = tokio::time::interval(Duration::from_millis(reg.renew_ms.into()));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut epoch = 0;

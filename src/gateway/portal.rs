@@ -62,6 +62,18 @@ pub async fn create(
         if added != 1 {
             return Err(crate::error::Error::bad("同名入口已存在。"));
         }
+        crate::audit::record(
+            tx,
+            "cli",
+            "reign",
+            if management {
+                "portal.create.management"
+            } else {
+                "portal.create"
+            },
+            "success",
+            &name,
+        )?;
         Ok(())
     })
     .await
@@ -72,7 +84,13 @@ pub async fn create(
 
 pub async fn revoke(db: &Db, name: String) -> Result<()> {
     let n = db
-        .write(move |tx| Ok(tx.execute("DELETE FROM portals WHERE name=?1", [name])?))
+        .write(move |tx| {
+            let n = tx.execute("DELETE FROM portals WHERE name=?1", [&name])?;
+            if n == 1 {
+                crate::audit::record(tx, "cli", "reign", "portal.revoke", "success", &name)?;
+            }
+            Ok(n)
+        })
         .await
         .map_err(crate::cli_error)?;
     ensure!(n == 1, "找不到该入口");

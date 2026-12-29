@@ -3,7 +3,7 @@
 # on the test host. Reign publishes only the two transports of one Route port.
 set -eu
 cd "$(dirname "$0")/.."
-export REIGN_IMAGE=${1:-reign:0.3.0-pre.1}
+export REIGN_IMAGE=${1:-reign:0.4.0-pre.1}
 docker image inspect "$REIGN_IMAGE" >/dev/null
 export REIGN_ROUTE_CHECK=${REIGN_ROUTE_CHECK:-"$PWD/target/debug/examples/route-check"}
 portal=${REIGN_PORTAL:-"$PWD/target/debug/reign-portal"}
@@ -20,6 +20,7 @@ test -f "$module" || { echo '请先编译 preferences 或准备 dist/preferences
 tmp=$(mktemp -d)
 project="reign-check-$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
 compose() {
+    if [ -n "${overlay:-}" ]; then set -- -f "$overlay" "$@"; fi
     if [ -n "${REIGN_TEST_OVERRIDE:-}" ]; then
         docker compose -p "$project" --project-directory "$tmp" -f "$tmp/compose.yaml" -f "$REIGN_TEST_OVERRIDE" "$@"
     else
@@ -37,6 +38,13 @@ cleanup() {
     stop_adapter
     if [ -f "$tmp/compose.yaml" ]; then
         compose down --volumes --timeout 8
+        # The restore override detaches the original account volume. Some
+        # Compose versions only remove volumes referenced by the last model.
+        for suffix in accounts archive restored; do
+            volume="${project}_${suffix}"
+            owner=$(docker volume inspect --format '{{ index .Labels "com.docker.compose.project" }}' "$volume" 2>/dev/null || :)
+            if [ "$owner" = "$project" ]; then docker volume rm "$volume"; fi
+        done
     fi
     rm -rf "$tmp"
 }
@@ -55,6 +63,12 @@ umask 077
 mkdir -p "$tmp/plugins"
 cp "$module" modules/preferences/preferences.toml "$tmp/plugins/"
 cp reign.toml compose.yaml "$tmp/"
+# Keep all recovery drills in the disposable Compose project. Extra named
+# volumes inherit /data ownership from the unprivileged image.
+cat >> "$tmp/compose.yaml" <<'YAML'
+  archive:
+  restored:
+YAML
 # Config files must be readable by the unprivileged container user.
 chmod 755 "$tmp/plugins"
 chmod 644 "$tmp/reign.toml" "$tmp/plugins"/*
@@ -114,6 +128,54 @@ admin.login("admin", Path(sys.argv[2]).read_text().strip())
 data = admin.route(SETTINGS, token=admin.tokens()["access_token"])
 assert data == {"theme": "night", "scale": 1.1, "language": "中文"}
 print("Portal trust, credentials and preferences persisted after container replacement")
+PY
+if [ -n "$packages" ]; then
+    python3 -B tests/services.py --disposable-port "$REIGN_PORT" --reboot < "$tmp/password"
+fi
+
+# The running supervisor must refuse an inconsistent volume-wide backup.
+if compose run --rm --no-deps --pull never -T reign backup --output /busy </dev/null >"$tmp/busy" 2>&1; then
+    echo "unexpected backup while online" >&2
+    exit 1
+fi
+grep -q '数据卷正在使用' "$tmp/busy"
+stop_adapter
+compose stop --timeout 35 reign
+cat > "$tmp/archive.yaml" <<'YAML'
+services:
+  reign:
+    environment:
+      REIGN_DATABASE: /original/reign.sqlite3
+    volumes:
+      - accounts:/original
+      - archive:/data
+YAML
+overlay="$tmp/archive.yaml"
+compose run --rm --no-deps --pull never -T reign backup --output /data/snapshot </dev/null
+cat > "$tmp/restored.yaml" <<'YAML'
+services:
+  reign:
+    volumes:
+      - archive:/archive:ro
+      - restored:/data
+YAML
+overlay="$tmp/restored.yaml"
+compose run --rm --no-deps --pull never -T reign verify-backup --input /archive/snapshot </dev/null
+compose run --rm --no-deps --pull never -T reign restore --input /archive/snapshot </dev/null
+compose run --rm --no-deps --pull never -T reign portal-create check --management \
+    --address "127.0.0.1:$REIGN_ROUTE_PORT" > "$tmp/test.portal" </dev/null
+compose up -d --no-build --pull never --force-recreate --wait --wait-timeout 80
+start_adapter
+python3 -B - "$REIGN_ISSUER" "$tmp/password" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0,"tests")
+from e2e import Browser, SETTINGS
+admin = Browser(sys.argv[1])
+admin.login("admin",Path(sys.argv[2]).read_text().strip())
+assert admin.route(SETTINGS, token=admin.tokens()["access_token"])["theme"]=="night"
+assert "volume.restore" in admin.call("/admin/audit?q=volume.restore")
+print("Fresh Docker volume recovery, administrator, portal, Wasm and audit OK")
 PY
 if [ -n "$packages" ]; then
     python3 -B tests/services.py --disposable-port "$REIGN_PORT" --reboot < "$tmp/password"

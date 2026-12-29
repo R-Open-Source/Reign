@@ -9,6 +9,7 @@ import os
 import secrets
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -55,7 +56,14 @@ def bundles(out, target, program):
             (source / "service.toml")
             .read_text()
             .replace('release = "1.0.0"', f'release = "{version}"')
+            .replace(
+                "schema_version = 1",
+                "schema_version = 2"
+                if version in ("1.2.0-fail", "1.3.0")
+                else "schema_version = 1",
+            )
         )
+        command("check", "--dir", staging)
         command(
             "pack",
             "--dir",
@@ -166,7 +174,32 @@ def run(origin, password, out, local_catalog=False):
         303,
     )
     member_csrf = member.login(username, p)
-    member.call(HOME, status=403)
+    for url in [
+        HOME,
+        "/admin/data",
+        "/admin/logs",
+        "/admin/logs/download",
+        "/admin/logs/diagnostic",
+        "/admin/audit",
+        "/admin/audit/download",
+    ]:
+        member.call(url, status=403)
+    member.call("/admin/data/config", {"csrf": member_csrf}, 403)
+    member.call(
+        "/admin/logs/policy",
+        {
+            "csrf": member_csrf,
+            "service": ID,
+            "revision": 0,
+            "level": "warn",
+            "retention_days": 1,
+            "max_size_mb": 1,
+        },
+        403,
+    )
+    admin.call("/admin/data/config", {"csrf": "invalid"}, 403)
+    admin.call("/admin/logs?from=2026-01-03T10%3A00&to=2025-01-03T10%3A00", status=400)
+    admin.call("/admin/audit?request=bad%27", status=400)
     import_file(member, member_csrf, b"x", 403)
     import_file(admin, "wrong", b"x", 403)
     payload = (out / "1.0.0.reign").read_bytes()
@@ -296,6 +329,10 @@ def run(origin, password, out, local_catalog=False):
     page = admin.call(HOME)
     action("stop", Inputs(page).values)
     page = wait_for(admin, lambda html: "已停用" in html)
+    stopped = data_page(admin)
+    admin.call("/admin/data/action", dict(stopped, action="clear-cache"), 303)
+    page = wait_for(admin, lambda html: "已停用" in html)
+    assert "清理缓存" in admin.call("/admin/data?service=" + ID)
     member.route(GET, token=other, status=401)
     action("start", Inputs(page).values)
     page = wait_for(admin, lambda html: "运行中" in html)
@@ -307,8 +344,240 @@ def run(origin, password, out, local_catalog=False):
     install("1.3.0")
     wait_for(admin, lambda html: "运行中" in html)
     verify(admin)
+    resources(admin, csrf)
     print(
         "Revocation, stop, start, uninstall, reinstall with data retained OK",
+        flush=True,
+    )
+
+
+def data_page(admin):
+    page = admin.call("/admin/data?service=" + ID)
+    assert 'id="data-refresh"' not in page
+    fields = Inputs(page).values
+    return {key: fields[key] for key in ["csrf", "service", "generation"]}
+
+
+def exported(admin, path):
+    return [json.loads(line) for line in admin.call(path).splitlines()]
+
+
+def resources(admin, csrf):
+    raw = "fixture-" + secrets.token_hex(12)
+    token = admin.tokens(SCOPE, CLIENT)["access_token"]
+    data = "/admin/data?service=" + ID
+    page = admin.call(data)
+    assert "SQLite · 结构 2" in page and "迁移前" in page
+    assert "恢复时迁移" in page
+    legacy = Inputs(page).values["backup"]
+    admin.call(
+        "/admin/data/action",
+        {**data_page(admin), "action": "restore", "backup": legacy, "confirm": ID},
+        303,
+    )
+    wait_for(admin, lambda html: "运行中" in html)
+    admin.route(GET, token=token, status=401)
+    token = admin.tokens(SCOPE, CLIENT)["access_token"]
+    assert admin.route(GET, token=token)["value"]["number"] == 72
+    print(
+        "Restored a pre-migration snapshot using the current signed component and forward migrations OK",
+        flush=True,
+    )
+    change = "/admin/data/config"
+    task = "/admin/data/action"
+    log = "/admin/logs"
+    policy = log + "/policy"
+    audit = "/admin/audit/download?service=" + ID
+    fields = data_page(admin)
+    for key, value in [
+        ("max_bytes", "100"),
+        ("max_bytes", "NaN"),
+        ("output", "unknown"),
+        ("read_only", "1"),
+        ("unknown", "test"),
+        ("access_key", "  "),
+    ]:
+        admin.call(change, {**fields, "value." + key: value}, 400)
+    admin.call(
+        change,
+        {
+            **fields,
+            "value.label": "备份前",
+            "value.max_bytes": "2048",
+            "value.access_key": raw,
+            "value.read_only": "false",
+            "value.output": "pretty",
+        },
+        303,
+    )
+    wait_for(admin, lambda html: "运行中" in html)
+    assert admin.route(GET, token=token)["label"] == "备份前"
+    admin.call(change, {**fields, "value.label": "stale"}, 400)
+    page = admin.call(data)
+    assert raw not in page and "已设置，留空保留原值" in page
+    admin.call(task, {**data_page(admin), "action": "backup"}, 303)
+    wait_for(admin, lambda html: "运行中" in html)
+    page = admin.call(data)
+    assert "手动" in page and raw not in page
+    point = Inputs(page).values["backup"]
+    changed = {"number": 99, "body": "lab-record-content-never-logged"}
+    assert admin.route(PUT, changed, token=token)["value"] == changed
+    admin.call(
+        change,
+        {
+            **data_page(admin),
+            "value.label": "备份后",
+            "value.read_only": "true",
+            "value.access_key": "",
+            "clear.access_key": "yes",
+        },
+        303,
+    )
+    wait_for(admin, lambda html: "运行中" in html)
+    assert "尚未设置" in admin.call(data)
+    assert admin.route(GET, token=token)["label"] == "备份后"
+    admin.route(PUT, {"number": 1}, token=token, status=403)
+    fields = {**data_page(admin), "backup": point, "action": "restore"}
+    admin.call(task, {**fields, "confirm": "different"}, 400)
+    admin.call(task, {**fields, "confirm": ID, "backup": "../invalid"}, 400)
+    admin.call(task, {**fields, "confirm": ID}, 303)
+    wait_for(admin, lambda html: "运行中" in html)
+    page = admin.call(data)
+    assert "恢复前" in page and "已设置，留空保留原值" in page
+    admin.route(GET, token=token, status=401)
+    token = admin.tokens(SCOPE, CLIENT)["access_token"]
+    state = admin.route(GET, token=token)
+    assert state["value"]["number"] == 72 and state["label"] == "备份前"
+    fields = {**data_page(admin), "action": "delete", "backup": point, "confirm": ID}
+    admin.call(task, fields, 303)
+    assert point not in admin.call(data)
+    admin.call(task, fields, 400)
+    print(
+        "Managed schema migration, typed settings, secret retention, backup/restore and grant invalidation OK",
+        flush=True,
+    )
+
+    records = exported(admin, audit)
+    written = next(
+        e for e in records if e["action"] == "record.write" and e["result"] == "success"
+    )
+    assert written["target"] == "record.put" and written["source"] == "service"
+    assert any(
+        e["action"] == "record.write" and e["result"] == "denied" for e in records
+    )
+    assert any(e["action"] == "backup.delete" for e in records)
+    q = urllib.parse.urlencode({"request": written["request_id"], "service": ID})
+    entries = exported(admin, log + "/download?" + q)
+    assert {e["source"] for e in entries} >= {"sdk", "route"}
+    assert all(e["request_id"] == written["request_id"] for e in entries)
+    assert any(
+        e["actor"] == written["actor"] and e["elapsed_ms"] is not None for e in entries
+    )
+    assert all(
+        e["request_id"] == written["request_id"]
+        for e in exported(admin, audit + "&" + q.split("&")[0])
+    )
+    assert "关联审计" in admin.call(log + "?" + q)
+    assert "关联日志" in admin.call("/admin/audit?" + q)
+    assert not exported(
+        admin, log + "/download?service=" + ID + "&from=2099-01-01T01%3A00"
+    )
+    assert not exported(admin, log + "/download?q=" + urllib.parse.quote("' OR 1=1 --"))
+    errors = exported(admin, log + "/download?service=" + ID + "&level=error")
+    assert errors and all(e["level"] == "error" for e in errors)
+    assert any("脱敏" in e["message"] for e in errors)
+    diag = admin.call(log + "/diagnostic?service=" + ID)
+    assert diag["components"][0]["schema_version"] == 2
+    assert all(e["service_id"] == ID for e in diag["logs"])
+    body = json.dumps([diag, records])
+    for forbidden in [token, raw, csrf, changed["body"], "lab-fixture-do-not-store"]:
+        assert forbidden not in body
+    assert not exported(
+        admin, log + "/download?service=" + ID + "&q=lab-record-content"
+    )
+    options = {
+        "csrf": csrf,
+        "service": ID,
+        "level": "error",
+        "revision": 0,
+        "retention_days": 3,
+        "max_size_mb": 4,
+    }
+    admin.call(policy, dict(options, max_size_mb=0), 400)
+    admin.call(policy, dict(options, csrf="bad"), 403)
+    before = data_page(admin)
+    admin.call(policy, options, 303)
+    admin.call(policy, options, 400)
+    assert before == data_page(admin), "policy change must not restart the service"
+    last = exported(admin, log + "/download?service=" + ID)[0]["id"]
+    assert admin.route(GET, token=token)["label"] == "备份前"
+    time.sleep(0.35)
+    assert exported(admin, log + "/download?service=" + ID)[0]["id"] == last
+    admin.call(policy, dict(options, revision=1, level="info"), 303)
+    assert any(e["action"] == "logs.policy" for e in exported(admin, audit))
+    print(
+        "Scoped request correlation, redacted diagnostics, separate audit, hot log policy and stale-form checks OK",
+        flush=True,
+    )
+
+
+def damaged_service(folder, origin, password):
+    admin = Browser(origin)
+    admin.login("admin", password)
+
+    def lifecycle(action):
+        admin.call(
+            HOME + "/action", dict(Inputs(admin.call(HOME)).values, action=action), 303
+        )
+        return wait_for(
+            admin, lambda html: ("运行中" if action == "start" else "已停用") in html
+        )
+
+    def current():
+        with contextlib.closing(sqlite3.connect(folder / "data/reign.sqlite3")) as db:
+            return json.loads(
+                db.execute(
+                    "SELECT record FROM installed WHERE service_id=?", (ID,)
+                ).fetchone()[0]
+            )
+
+    def restore(key):
+        admin.call(
+            "/admin/data/action",
+            dict(data_page(admin), action="restore", confirm=ID, backup=key),
+            303,
+        )
+        wait_for(admin, lambda h: "已停用" in h)
+
+    lifecycle("stop")
+    root = folder / "data/managed"
+    before = current()
+    assert "sealed" in before["settings"]["access_key"]
+    admin.call("/admin/data/action", dict(data_page(admin), action="backup"), 303)
+    wait_for(admin, lambda h: "已停用" in h)
+    page = "/admin/data?service=" + ID
+    bad = Inputs(admin.call(page)).values["backup"]
+    (root / "backups" / ID / bad / "database/service.sqlite3").write_bytes(
+        b"damaged-backup"
+    )
+    restore(bad)
+    assert current()["data_id"] == before["data_id"]
+    good = Inputs(admin.call(page)).values["backup"]
+    assert good != bad
+    admin.call(
+        "/admin/data/action",
+        dict(data_page(admin), action="delete", backup=bad, confirm=ID),
+        303,
+    )
+    live = root / "services" / ID / before["data_id"] / "database/service.sqlite3"
+    live.write_bytes(b"damaged-current")
+    restore(good)
+    assert "仅留存，无法直接恢复" in admin.call(page)
+    assert current()["data_id"] != before["data_id"]
+    lifecycle("start")
+    verify(admin)
+    print(
+        "Corrupt restore rejected, healthy backup recovers an unreadable live database and preserves damaged bytes OK",
         flush=True,
     )
 
@@ -324,6 +593,9 @@ def verify_reboot(origin, password):
     admin.login("admin", password)
     wait_for(admin, lambda html: "运行中" in html)
     verify(admin)
+    assert "3 天 · 4 MiB" in admin.call("/admin/logs?service=" + ID)
+    assert "已设置，留空保留原值" in admin.call("/admin/data?service=" + ID)
+    assert "backup.create" in admin.call("/admin/audit?service=" + ID)
     print(
         "Cold restart with persistent account, service and business data OK", flush=True
     )
@@ -373,7 +645,80 @@ def standalone(browser=False):
             check=True,
         )
         profile = portal.provision(folder, env)
-        for reboot in [False] if browser else [False, True]:
+
+        def offline(*args, ok=True, custom_env=None):
+            result = subprocess.run(
+                [binary, *args],
+                cwd=tmp,
+                env=custom_env or env,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=45,
+            )
+            assert (result.returncode == 0) == ok, (args, result.stderr[:200])
+            return result
+
+        archive = folder / "archive"
+        for reboot in [False] if browser else [False, True, "restore"]:
+            if reboot == "restore":
+                offline("backup", "--output", archive)
+                offline("backup", "--output", archive, ok=False)
+                offline("verify-backup", "--input", archive)
+                offline(
+                    "verify-backup",
+                    "--input",
+                    archive,
+                    ok=False,
+                    custom_env=dict(env, REIGN_ISSUER="http://localhost:1"),
+                )
+                offline("restore", "--input", archive, ok=False)
+                payload = archive / "payload"
+                assert not (payload / "managed/logs").exists()
+                assert not (payload / "managed/cache").exists()
+                key = payload / "managed/settings.key"
+                assert key.stat().st_mode & 0o077 == 0
+                original = key.read_bytes()
+                key.write_bytes(bytes(32))
+                offline("verify-backup", "--input", archive, ok=False)
+                (folder / "data").rename(folder / "old")
+                offline("restore", "--input", archive, ok=False)
+                assert not (folder / "data/reign.sqlite3").exists()
+                assert not (folder / "data/managed").exists()
+                key.write_bytes(original)
+                offline("restore", "--input", archive)
+                offline("verify-backup", "--input", archive)
+                with contextlib.closing(
+                    sqlite3.connect(folder / "data/reign.sqlite3")
+                ) as db:
+                    for table in [
+                        "sessions",
+                        "pending",
+                        "grants",
+                        "codes",
+                        "refresh_tokens",
+                        "devices",
+                        "portals",
+                    ]:
+                        assert (
+                            db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                            == 0
+                        )
+                    assert (
+                        db.execute(
+                            "SELECT COUNT(*) FROM audit_events WHERE action='volume.restore'"
+                        ).fetchone()[0]
+                        == 1
+                    )
+                    assert (
+                        db.execute("SELECT COUNT(*) FROM service_backups").fetchone()[0]
+                        >= 2
+                    )
+                profile = portal.provision(folder, env, "restored")
+                print(
+                    "Offline volume backup, tamper detection, empty target, credentials revoked and new portal OK",
+                    flush=True,
+                )
             proc = subprocess.Popen([binary, "serve"], cwd=tmp, env=env)
             try:
                 for _ in range(100):
@@ -389,7 +734,9 @@ def standalone(browser=False):
                     ):
                         break
                     time.sleep(0.1)
-                with portal.browser_adapter(profile, port, tcp=reboot):
+                offline("backup", "--output", folder / "busy", ok=False)
+                assert not (folder / "busy").exists()
+                with portal.browser_adapter(profile, port, tcp=bool(reboot)):
                     if browser:
                         subprocess.run(
                             ["node", ROOT / "tests/browser.cjs"],
@@ -407,6 +754,7 @@ def standalone(browser=False):
                         verify_reboot(origin, password)
                     else:
                         run(origin, password, out, True)
+                        damaged_service(folder, origin, password)
             finally:
                 proc.terminate()
                 proc.wait(timeout=15)

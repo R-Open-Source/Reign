@@ -127,6 +127,14 @@ pub(super) async fn decide(
             if !client.permits_redirect(&req.redirect_uri) {
                 return Err(INVALID);
             }
+            crate::audit::record(
+                tx,
+                &session.user.username,
+                "reign",
+                "oauth.authorize",
+                if allow { "success" } else { "denied" },
+                &client.id,
+            )?;
             if !allow {
                 return req.callback("error", "access_denied");
             }
