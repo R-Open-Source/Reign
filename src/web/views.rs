@@ -30,9 +30,11 @@ fn source_link() -> Html {
     html! {
         footer.source {
             "Reign " (env!("CARGO_PKG_VERSION")) " · "
-            a href=(env!("CARGO_PKG_REPOSITORY")) rel="noreferrer noopener" target="_blank" {"源代码"}
+            a href=(concat!(env!("CARGO_PKG_REPOSITORY"), "/tree/v", env!("CARGO_PKG_VERSION"))) rel="noreferrer noopener" target="_blank" {"源代码"}
             " · "
-            a href="https://github.com/R-Open-Source/Reign/blob/main/LICENSE" rel="noreferrer noopener" target="_blank" {"AGPLv3"}
+            a href=(concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/v", env!("CARGO_PKG_VERSION"), "/LICENSE")) rel="noreferrer noopener" target="_blank" {"AGPLv3"}
+            " · "
+            a href=(concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/v", env!("CARGO_PKG_VERSION"), "/ROUTE-EXCEPTION")) rel="noreferrer noopener" target="_blank" {"Route 链接许可"}
         }
     }
 }

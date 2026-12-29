@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
+
 //! Route-to-Route reverse proxy. Reserve the actual downstream stream before
 //! ACCEPT so that rejection and backpressure propagate to the original caller.
 use super::registration::{context, now_ms};

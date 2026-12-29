@@ -1,4 +1,4 @@
-# Reign 0.2 部署与验收
+# Reign 0.3 预发布版的部署与验收
 
 ## 私有网络
 
@@ -39,14 +39,13 @@ REIGN_PUBLISHERS=替换为发布公钥
 
 | 配置 | 默认值及说明 |
 | --- | --- |
-| `REIGN_IMAGE` | `reign:0.2.0` |
+| `REIGN_IMAGE` | `reign:0.3.0-pre.1` |
 | `REIGN_ROUTE_HOST` | `127.0.0.1`，仅允许宿主机本地连接。跨机器使用时换为私有接口 IP |
 | `REIGN_ROUTE_PORT` | `8788`，宿主机的 TCP 与 UDP 端口。设备入口使用相同的端口 |
 | `REIGN_PORT` | `8780`，浏览器设备的回环端口。不会发布为 Docker 主机端口 |
 | `REIGN_ISSUER` | 默认随 `REIGN_PORT` 生成 `http://localhost:<端口>`。私有入口保持这个格式。首次初始化 Route 身份后账号库绑定此值，变更前需规划账号及空间迁移 |
 | `REIGN_PUBLISHERS` | 可信 Ed25519 公钥，多个用英文逗号分隔，最多 16 个。移除公钥后依赖它的程序无法在下次启动时通过验证 |
 | `REIGN_CATALOG_URL` | 可选的已签名软件目录地址。外部源要求 HTTPS，回环 HTTP 只用于发行测试。不设置仍可在服务中心导入签名包 |
-| `ROUTE_SOURCE` | Docker 源码构建使用的 Route 仓库，默认 `../Route` |
 | `REIGN_RUST_IMAGE` | 默认 `rust:1.100.1-alpine3.25` |
 
 服务包目录是可选的发布渠道。使用离线导入时，家里的 Reign 无需对外请求软件目录。应用数据、账号请求和管理操作到服务器均走 Route。
@@ -57,8 +56,8 @@ REIGN_PUBLISHERS=替换为发布公钥
 # 在交付目录中核对文件。macOS 可用 shasum -a 256 -c SHA256SUMS
 sha256sum -c SHA256SUMS
 cd deploy
-docker load -i ../reign-0.2.0-linux-amd64.tar
-# ARM64 主机使用 ../reign-0.2.0-linux-arm64.tar
+docker load -i ../reign-0.3.0-pre.1-linux-amd64.tar
+# ARM64 主机使用 ../reign-0.3.0-pre.1-linux-arm64.tar
 docker compose config --quiet
 docker compose run --rm --no-deps --pull never reign check
 docker compose run --rm --no-deps --pull never reign init admin
@@ -67,7 +66,7 @@ docker compose exec reign /reign health
 docker compose ps
 ```
 
-两种镜像均标记为 `reign:0.2.0`，同一台主机只导入所需架构。首次初始化请交互输入管理员密码，之后无需再运行 `init`。原生服务安装或更新在网页上完成。
+两种镜像均标记为 `reign:0.3.0-pre.1`，同一台主机只导入所需架构。首次初始化请交互输入管理员密码，之后无需再运行 `init`。原生服务安装或更新在网页上完成。
 
 ### 从另一台设备连接
 
@@ -101,7 +100,7 @@ docker compose exec reign /reign reset-password admin
 
 ## 从源码构建和测试
 
-Rust 工作区最低版本在根 `Cargo.toml` 中声明。源码依赖与 Reign 同级的 Route 仓库。构建容器使用独立 BuildKit 上下文，运行镜像无 Cargo、shell、包管理器或 Docker 控制接口。
+Rust 工作区最低版本在根 `Cargo.toml` 中声明。构建只需这一份公开仓库。Cargo 会从 [Route-SDK Releases](https://github.com/R-Open-Source/Route-SDK/releases) 自动下载并校验与目标平台匹配的静态库。断网构建及缓存说明见 [Route SDK](route-sdk.md)。运行镜像无 Cargo、shell、包管理器或 Docker 控制接口。
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -110,7 +109,7 @@ rustup target add wasm32-unknown-unknown
 REIGN_PACK="$PWD/target/release/reign-pack" python3 -B tests/services.py --browser
 
 docker compose -f compose.yaml -f compose.build.yaml build
-./scripts/test-image.sh reign:0.2.0
+./scripts/test-image.sh reign:0.3.0-pre.1
 ./scripts/package.sh
 ```
 
@@ -121,9 +120,24 @@ work=$(mktemp -d)
 REIGN_PACK="$PWD/target/release/reign-pack" python3 -B tests/services.py \
   --build-for linux-amd64 --program target/x86_64-unknown-linux-musl/release/relay-lab \
   --releases "$work"
-REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh reign:0.2.0
+REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh reign:0.3.0-pre.1
 ```
 
 在 ARM64 目标上把两个架构名换成 `linux-arm64` 和 `aarch64-unknown-linux-musl`。完成后删除这次创建的样例目录。镜像测试使用随机 Compose 项目名和独立卷，会核对端口、权限、OAuth、Route、服务安装、恢复及重建持久性。
 
 `scripts/package.sh` 依赖 Python 3 和支持目标平台的 Buildx 构建器，分别输出两个架构的 Docker 导入包。已有静态主程序时可直接放到 `dist/linux-amd64/reign` 和 `dist/linux-arm64/reign`，执行 `REIGN_SOURCE=prebuilt ./scripts/package.sh`。脚本检查架构、许可证、文件白名单和容器入口，并逐字节比对预构建程序。
+
+### 生成离线预发布包
+
+在[下载页](https://github.com/R-Open-Source/Reign/releases)中选择服务器架构对应的 `reign-<version>-linux-<arch>.tar.gz`。解压外层压缩包后再用 `docker load` 加载里面的 `.tar` 文件。`bin/` 包含与该平台匹配的 `reign-portal`、`reign-client` 和 `reign-pack`。Apple 芯片 Mac 的工具包只包含本机工具及其许可，服务器镜像另行下载。
+
+自行打包时先按照前文生成镜像和 Wasm 模块。将 `preferences.wasm` 放进 `dist/`。为需要的目标编译三个工具后，把它们的目录交给 `scripts/bundle.py`。
+
+```sh
+cargo build --locked --release --target x86_64-unknown-linux-musl \
+  -p reign-portal -p reign-package -p reign-client --bins
+cp target/wasm32-unknown-unknown/release/preferences.wasm dist/
+python3 -B scripts/bundle.py linux-amd64 --tools target/x86_64-unknown-linux-musl/release
+```
+
+脚本只收录明确列出的程序、默认部署文件、许可证、源码地址与校验清单。不会读取现有数据卷、用户凭据或部署目录中的 `.env`。解压后在交付包根目录运行 `sha256sum -c SHA256SUMS` 核对内容。

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
+
 //! Native service SDK. Startup identity is supplied once on the child's stdin.
 //! A service only exposes reverse Route calls, never a listening HTTP socket.
 use anyhow::{Context, Result, ensure};

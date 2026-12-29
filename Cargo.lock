@@ -1142,12 +1142,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
-name = "minicbor"
-version = "2.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7244eafd1e09e7c4e33043881997aa6ab6dffff3ed2cee3395a278980481d6e"
-
-[[package]]
 name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1333,7 +1327,7 @@ dependencies = [
 
 [[package]]
 name = "preferences"
-version = "0.2.0"
+version = "0.3.0-pre.1"
 dependencies = [
  "reign-module",
  "serde_json",
@@ -1386,7 +1380,6 @@ version = "0.11.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
- "aws-lc-rs",
  "bytes",
  "getrandom 0.4.4",
  "lru-slab",
@@ -1538,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "reign"
-version = "0.2.0"
+version = "0.3.0-pre.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1554,7 +1547,7 @@ dependencies = [
  "reign-portal",
  "reign-service",
  "reqwest",
- "route",
+ "route-sdk",
  "rpassword",
  "rusqlite",
  "rustls",
@@ -1576,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "reign-client"
-version = "0.2.0"
+version = "0.3.0-pre.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1585,7 +1578,7 @@ dependencies = [
  "oauth2",
  "open",
  "reqwest",
- "route",
+ "route-sdk",
  "serde",
  "serde_json",
  "subtle",
@@ -1595,7 +1588,7 @@ dependencies = [
 
 [[package]]
 name = "reign-module"
-version = "0.2.0"
+version = "0.3.0-pre.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1603,7 +1596,7 @@ dependencies = [
 
 [[package]]
 name = "reign-package"
-version = "0.2.0"
+version = "0.3.0-pre.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1621,13 +1614,13 @@ dependencies = [
 
 [[package]]
 name = "reign-portal"
-version = "0.2.0"
+version = "0.3.0-pre.1"
 dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
  "clap",
- "route",
+ "route-sdk",
  "serde",
  "serde_json",
  "tokio",
@@ -1637,11 +1630,11 @@ dependencies = [
 
 [[package]]
 name = "reign-service"
-version = "0.2.0"
+version = "0.3.0-pre.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
- "route",
+ "route-sdk",
  "serde",
  "serde_json",
  "tokio",
@@ -1650,7 +1643,7 @@ dependencies = [
 
 [[package]]
 name = "relay-lab"
-version = "0.2.0"
+version = "0.3.0-pre.1"
 dependencies = [
  "anyhow",
  "reign-service",
@@ -1711,28 +1704,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "route"
-version = "0.1.0"
+name = "route-sdk"
+version = "1.0.0-pre.2"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
- "quinn",
- "quinn-proto",
- "rand 0.10.5",
- "route-core",
- "rustls",
+ "flate2",
+ "ring",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
  "tokio",
- "tokio-rustls",
  "tokio-util",
- "zeroize",
-]
-
-[[package]]
-name = "route-core"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "minicbor",
+ "ureq",
  "zeroize",
 ]
 
@@ -1815,6 +1800,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -2384,6 +2370,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
+name = "ureq"
+version = "3.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d14ef2a0a9a4a8ae4425f87bf7e33a29dcbb7ccfa382d5becaae62dca7e588a4"
+dependencies = [
+ "base64 0.23.1",
+ "log",
+ "percent-encoding",
+ "rustls",
+ "rustls-pki-types",
+ "ureq-proto",
+ "utf8-zero",
+ "webpki-roots",
+]
+
+[[package]]
+name = "ureq-proto"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab9375d563e483ef4fa1268fbd7c0fefc0e39598920872e1e7eff4f05210b57"
+dependencies = [
+ "base64 0.23.1",
+ "http",
+ "httparse",
+ "log",
+]
+
+[[package]]
 name = "url"
 version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2395,6 +2409,12 @@ dependencies = [
  "serde",
  "serde_derive",
 ]
+
+[[package]]
+name = "utf8-zero"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8c0a043c9540bae7c578c88f91dda8bd82e59ae27c21baca69c8b191aaf5a6e"
 
 [[package]]
 name = "utf8_iter"

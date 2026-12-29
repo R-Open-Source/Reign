@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
+
 //! Service metadata lives in SQLite. Child handles, leases and approvals live only
 //! for one supervisor lifetime. A staged binary never becomes a route by itself.
 pub mod catalog;

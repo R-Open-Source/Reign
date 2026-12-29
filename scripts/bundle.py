@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
+
+"""Bundle pre-verified Docker archives or native command-line tools for download."""
+
+import argparse
+import hashlib
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SDK = ROOT / "vendor/route-sdk"
+
+
+def copy(src, dest, executable=False):
+    if src.is_symlink() or not src.is_file():
+        raise ValueError("missing or unexpected release input " + str(src))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dest)
+    dest.chmod(0o755 if executable else 0o644)
+
+
+def bundle(args, version, folder):
+    for name in ("LICENSE", "ROUTE-EXCEPTION"):
+        copy(ROOT / name, folder / name)
+    for name in ("UPSTREAM", "BINARY-LICENSE", "THIRD-PARTY-NOTICES"):
+        copy(SDK / name, folder / "route-sdk" / name)
+    (folder / "SOURCE").write_text(
+        f"Reign v{version}\n"
+        f"https://github.com/R-Open-Source/Reign/tree/v{version}\n"
+        f"https://github.com/R-Open-Source/Reign/blob/v{version}/docs/deployment.md\n"
+        "See LICENSE and ROUTE-EXCEPTION. The runtime license is in route-sdk/.\n",
+        encoding="utf-8",
+    )
+    for name in ("reign-client", "reign-portal", "reign-pack"):
+        binary = args.tools / name
+        with binary.open("rb") as f:
+            header = f.read(20)
+        if args.target == "macos-arm64":
+            valid = header.startswith(bytes.fromhex("cffaedfe0c000001"))
+        else:
+            valid = (
+                header[:6] == b"\x7fELF\x02\x01"
+                and int.from_bytes(header[18:20], "little")
+                == {"linux-amd64": 62, "linux-arm64": 183}[args.target]
+            )
+        if not valid:
+            raise ValueError("incorrect binary target for " + name)
+        copy(binary, folder / "bin" / name, executable=True)
+    if args.target.startswith("linux-"):
+        arch = args.target.split("-")[1]
+        image = args.dist / f"reign-{version}-{args.target}.tar"
+        subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                ROOT / "scripts/verify-image.py",
+                image,
+                arch,
+                version,
+            ],
+            check=True,
+        )
+        copy(image, folder / image.name)
+        for name in ("compose.yaml", "reign.toml", "plugins/.gitkeep"):
+            copy(ROOT / name, folder / "deploy" / name)
+        copy(args.dist / "preferences.wasm", folder / "preferences.wasm")
+        copy(ROOT / "modules/preferences/preferences.toml", folder / "preferences.toml")
+    hashes = []
+    for p in sorted(folder.rglob("*")):
+        if p.is_file():
+            hashes.append(
+                hashlib.sha256(p.read_bytes()).hexdigest()
+                + "  "
+                + p.relative_to(folder).as_posix()
+                + "\n"
+            )
+    (folder / "SHA256SUMS").write_text("".join(hashes), encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("target", choices=["linux-amd64", "linux-arm64", "macos-arm64"])
+    parser.add_argument("--tools", type=Path, required=True)
+    parser.add_argument("--dist", type=Path, default=ROOT / "dist")
+    args = parser.parse_args()
+    version = re.search(
+        r'^version = "([^"]+)"', (ROOT / "Cargo.toml").read_text(), re.MULTILINE
+    )[1]
+    name = f"reign-{version}-{args.target}"
+    args.dist.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.dist) as temp:
+        folder = Path(temp) / name
+        bundle(args, version, folder)
+        archive = Path(temp) / (name + ".tar.gz")
+        with tarfile.open(archive, "w:gz", format=tarfile.USTAR_FORMAT) as out:
+            for p in sorted(folder.rglob("*")):
+                if not p.is_file():
+                    continue
+                info = out.gettarinfo(
+                    str(p), (Path(name) / p.relative_to(folder)).as_posix()
+                )
+                info.uid = info.gid = 0
+                info.uname = info.gname = ""
+                with p.open("rb") as data:
+                    out.addfile(info, data)
+        dest = args.dist / archive.name
+        archive.replace(dest)
+        print(dest)
+
+
+if __name__ == "__main__":
+    main()

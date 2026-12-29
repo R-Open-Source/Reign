@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
+
 use crate::{config::Config, db::Db};
 use anyhow::{Result, ensure};
 use rcgen::{

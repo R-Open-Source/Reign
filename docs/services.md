@@ -1,4 +1,4 @@
-# 在 Reign 0.2 中发布一个软件的服务端
+# 在 Reign 0.3 中发布一个软件的服务端
 
 软件团队在自己的仓库维护 `server/`、业务消息、迁移和测试。交付物是每个目标平台一份签名的 `.reign` 服务包。管理员第一次批准时，Reign 一并登记服务、操作和公开 OAuth 客户端。后续版本继续在服务中心更新。
 
@@ -23,7 +23,7 @@ reign-service = { path = "../../Reign/crates/reign-service" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-SDK 重新导出 `reign_service::route`，服务端可从这里引用 `Host`、`Open`、`Stream` 和错误码，避免引入多份不兼容的 Route 类型。构建机仍需具备与 Reign 兼容的同级 Route SDK。
+SDK 重新导出 `reign_service::route`，服务端可从这里引用 `Host`、`Open`、`Stream` 和错误码，避免引入多份不兼容的 Route 类型。客户端可使用同一版本的 `reign_client::route`。构建时自动下载目标平台的签名静态库，无需申请私有仓库权限。接入及离线构建步骤见[公开 SDK 说明](route-sdk.md)。
 
 ## 清单约束
 

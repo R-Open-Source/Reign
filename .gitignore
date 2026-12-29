@@ -1,5 +1,7 @@
 /target/
 /dist/
+/docker/route-sdk/*
+!/docker/route-sdk/.gitkeep
 /data/
 /plugins/*
 !/plugins/.gitkeep
