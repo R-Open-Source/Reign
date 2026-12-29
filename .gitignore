@@ -1,0 +1,27 @@
+/target/
+/dist/
+/data/
+/plugins/*
+!/plugins/.gitkeep
+/reign.local.toml
+*.sqlite3*
+.env
+.DS_Store
+
+__pycache__/
+.ruff_cache/
+*.pk8
+*.reign
+*.rgi
+*.portal
+*.portal.json
+*.pem
+*.key
+*.p12
+*.pass
+*.secret
+.env.*
+!.env.example
+
+# Working design copies include private transport notes, maintained separately.
+/docs/design/

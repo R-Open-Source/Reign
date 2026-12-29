@@ -1,0 +1,12 @@
+abi = 1
+id = "preferences"
+name = "偏好同步"
+version = "0.1.0"
+
+[[routes]]
+method = "GET"
+path = "/settings"
+
+[[routes]]
+method = "PUT"
+path = "/settings"

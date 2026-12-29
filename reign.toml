@@ -1,0 +1,14 @@
+# 服务端公开地址必须与浏览器看到的来源一致。非回环地址请配置 HTTPS 反向代理。
+issuer = "http://localhost:8780"
+bind = "127.0.0.1:8780"
+database = "data/reign.sqlite3"
+module_dir = "plugins"
+
+# 原生应用不分发 client_secret。省略回环端口表示由系统临时分配。
+[[clients]]
+id = "reign-cli"
+name = "Reign CLI"
+redirect_uris = ["http://127.0.0.1/auth/callback", "http://[::1]/auth/callback"]
+device_flow = true
+# 仅在安装对应模块后，才能申请该模块的权限。
+scopes = ["profile", "offline_access", "preferences:read", "preferences:write"]

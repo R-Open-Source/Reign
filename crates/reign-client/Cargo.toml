@@ -1,0 +1,23 @@
+[package]
+name = "reign-client"
+description = "Native OAuth client and interactive login example for Reign"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+oauth2 = "5"
+open = "5"
+reqwest.workspace = true
+serde.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+url.workspace = true
+base64.workspace = true
+route.workspace = true
+serde_json.workspace = true

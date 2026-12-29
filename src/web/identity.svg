@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 640" fill="none">
+ <defs>
+  <linearGradient id="face" x1="0" y1="0" x2=".83" y2="1">
+   <stop stop-color="#fff"/><stop offset=".58" stop-color="#e8f8ff"/><stop offset="1" stop-color="#94d6ff"/>
+  </linearGradient>
+  <linearGradient id="base" x1=".4" y1="0" x2=".5" y2="1">
+   <stop stop-color="#3e94f8"/><stop offset="1" stop-color="#143fbd"/>
+  </linearGradient>
+  <linearGradient id="orbit">
+    <stop stop-color="#c4f9ff"/><stop offset=".43" stop-color="#bcf8ff" stop-opacity=".9"/><stop offset="1" stop-color="#68c3ff" stop-opacity=".35"/>
+  </linearGradient>
+  <radialGradient id="blur">
+    <stop stop-color="#071969" stop-opacity=".45"/><stop offset="1" stop-color="#071969" stop-opacity="0"/>
+  </radialGradient>
+  <pattern id="grid" width="46" height="46" x="20" y="20" patternUnits="userSpaceOnUse">
+    <path stroke="#badfff" stroke-width="1.5" d="M0 0h46M0 0v46" opacity=".28"/>
+  </pattern>
+  <path id="r" d="M206 184H344C452 184 476 321 381 358L458 452H365L251 307H341C384 307 385 252 341 252H206Z"/>
+  <path id="stem" d="M206 278H272V452H206Z"/>
+  <path id="cross" stroke="#cdf4ff" d="M-6 0H6M0-6V6"/>
+ </defs>
+ <circle cx="320" cy="320" r="278" stroke="#afcfff" stroke-opacity=".26" stroke-dasharray="2 7"/>
+ <circle cx="320" cy="320" r="230" fill="url(#grid)" stroke="#bcddff" stroke-opacity=".48"/>
+ <circle cx="320" cy="320" r="202" stroke="#afd6ff" stroke-opacity=".26"/>
+ <g opacity=".75">
+  <use href="#cross" x="90" y="320"/><use href="#cross" x="550" y="320"/>
+  <use href="#cross" x="320" y="90"/><use href="#cross" x="320" y="550"/>
+ </g>
+ <ellipse cx="320" cy="446" rx="196" ry="100" fill="url(#blur)"/>
+ <g transform="rotate(-24 320 320)">
+  <path d="M17 320a303 96 0 1 1 606 0" stroke="url(#orbit)" stroke-width="1.5"/>
+  <circle cx="494" cy="241" r="7" fill="#8df4ff"/>
+ </g>
+ <g transform="translate(2 -12) skewY(-2)">
+  <use href="#r" y="30" fill="#0c32a3"/>
+  <use href="#r" y="20" fill="url(#base)"/>
+  <path fill="#5dacf7" d="M206 252h135v20H206zM365 452h93v20h-93zM251 307v20l114 145v-20z"/>
+  <use href="#stem" y="25" fill="#1037aa"/>
+  <use href="#stem" y="15" fill="url(#base)"/>
+  <use href="#stem" fill="#89edff"/>
+  <use href="#r" fill="url(#face)"/>
+ </g>
+ <g transform="rotate(-24 320 320)">
+  <path d="M17 320a303 96 0 1 0 606 0" stroke="url(#orbit)" stroke-width="2"/>
+  <circle cx="148" cy="399" r="16" fill="#2266e0" stroke="#a9f3ff"/>
+  <circle cx="148" cy="399" r="8" fill="#dbfdff"/>
+ </g>
+</svg>

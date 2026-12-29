@@ -1,0 +1,93 @@
+# 在 Reign 0.2 中发布一个软件的服务端
+
+软件团队在自己的仓库维护 `server/`、业务消息、迁移和测试。交付物是每个目标平台一份签名的 `.reign` 服务包。管理员第一次批准时，Reign 一并登记服务、操作和公开 OAuth 客户端。后续版本继续在服务中心更新。
+
+## 最小可运行项目
+
+可直接参考 [relay-lab](../examples/relay-lab)。它有两个普通存取操作、一个双向回显操作和一个只转发二进制内容的测试操作。它不实现真实产品的设备配对、内容密钥管理或终端访问。
+
+| 文件 | 职责 |
+| --- | --- |
+| [service.toml](../examples/relay-lab/service.toml) | 产品归属、版本、数据格式、授权范围、每个 Route 操作的模式和配额 |
+| [clients.toml](../examples/relay-lab/clients.toml) | 公开客户端 ID、名称、准确回调地址、是否支持设备码、最大权限集合 |
+| [src/main.rs](../examples/relay-lab/src/main.rs) | 读取引导信息、处理反向调用、按个人空间分区 |
+| [reign-service](../crates/reign-service/src/lib.rs) | 内部 Route 连接、一次性实例身份、双向 TLS、实例注册、健康探测和租约 |
+| [reign-client](../crates/reign-client/src/lib.rs) | 应用端登录、可信入口发现和 Route 认证 |
+
+在与 Reign 同级的软件仓库中，如果服务程序位于 `server/`，可按以下方式依赖 SDK。
+
+```toml
+[dependencies]
+anyhow = "1"
+reign-service = { path = "../../Reign/crates/reign-service" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+SDK 重新导出 `reign_service::route`，服务端可从这里引用 `Host`、`Open`、`Stream` 和错误码，避免引入多份不兼容的 Route 类型。构建机仍需具备与 Reign 兼容的同级 Route SDK。
+
+## 清单约束
+
+- `manifest_version = 1`、`kind = "service"`、`route_major = 1`。软件独立选择非零 `api_major`。使用语义化版本填写 `release` 和 `min_reign`，提供可显示的 `name`。
+- `app_id` 表示产品，`service_id` 表示它的服务。ID 使用 1 至 64 个小写字母、数字或短横线，首尾不能是短横线。服务名和应用名保留 `core`、`route`、`reign`。操作名用点分隔相同规则的片段，最多 128 字节。
+- 当前支持 `isolation = "personal"`，`storage` 可选 `none` 或 `service`。数据格式 `data_version` 从 1 起。若新版本能从旧格式迁移，用 `migrate_from = [1]` 之类的清单明确声明。迁移逻辑由服务实现。
+- `capabilities` 声明 1 至 64 个局部 ID 和用户可读的 label。每个操作引用本服务的完整权限，例如 `relay-lab:read`。每包声明 1 至 32 个公开客户端。其权限只能选用本服务的能力、`profile` 和 `offline_access`。客户端 ID 在停用、卸载及版本更替后继续保留归属。
+- 每个服务包含 1 至 128 个操作。编解码可选 `json`、`cbor`、`bytes`。保护策略可选 `transport` 或 `end_to_end`。调用建立预算 `deadline_ms` 为 1 至 60000 毫秒。
+
+| 模式 | 限额与重试 |
+| --- | --- |
+| `unary` | 分别声明 `request_max` 和 `response_max`，均为 1 B 至 8 MiB。`retry` 取 `safe`、`keyed` 或 `never` |
+| `server_stream`、`client_stream`、`bidi` | 需要 `message_max`、`idle_ms`、`lifetime_ms`、`bytes_per_second`，每条消息不超过 8 MiB，使用 `retry = "never"` |
+
+`keyed` 操作要求调用方提交幂等键。由服务把去重记录与业务写入放进同一事务。其他策略拒绝幂等键。断线后不要自动重放未确认写入。端到端内容保护要求产品实现自己的可信设备验证和密文处理。Route 网关只把该类流交给专用的 `CiphertextHandler`，不会为产品生成或保存内容密钥。
+
+## 服务启动与调用
+
+1. Reign 校验包签名、程序平台、摘要、兼容版本和所属产品，直接执行固定入口。容器里没有 shell，也不运行安装脚本。程序工作目录是本次版本可用的数据目录。不要依赖管理员环境变量或额外监听端口。
+2. 进程只读一次 `Bootstrap::read()`。在 `bootstrap.data_dir` 下完成数据检查、必要迁移和存储初始化。失败时在注册前退出。绝对路径会在版本切换时改变，业务数据应使用相对位置。
+3. 运行 `bootstrap.serve(Arc::new(handler)).await`。服务通过回环 Route 拨入 Reign，使用一次性实例证书，完成 `core / 1 / instances.register`。首个有效租约和健康探测通过才会发布路由。实例每 5 秒续租，15 秒失效。连接断开后退出，交由 Reign 重新启动。
+4. 在 `Host::authorize` 核验本产品的操作、模式、保护和权限。用 `CallContext::from_open(open)?` 获取可信上下文。在 `dispatch` 或专用密文处理器中完成资源归属、设备权限、序号和业务约束检查。不要信任载荷内自报的用户或空间 ID。
+5. 只将已核验的 `issuer + sub + space_id` 作为用户分区依据。可读取 `client_id`、`app_id`、本次 `scope`、`request_id`、`session_id`、`grant_id`、`generation` 及 `connection_epoch`。这些引用不能作为新凭据使用。软件服务不会收到用户密码、访问令牌或刷新令牌。
+6. 处理长任务时监听 `call.cancelled`，在写入前重新检查业务授权和资源版本。网关每 3 秒核验长流权限，单次租约最多 12 秒，受访问令牌期限约束。用户授权撤销会影响对应流。不要记录设备私钥、密钥、令牌、授权码或业务正文。
+
+### 给 Rift 维护者
+
+将独立服务入口放在 Rift 仓库。选定稳定的 `app_id`、`service_id` 和每个平台的 `client_id` 后，按示例提供两份清单。设备身份、配对状态、连接库和终端中继由 Rift 维护。Reign 登录不自动授予终端访问权限。客户端先通过 `core / 1 / services.list` 确认可用操作，随后直接打开对应 Route 流。服务包签发前分别验证两个 Linux 平台的静态可执行文件。Reign 无需引入 Rift 的源码、客户端依赖或专用端口。
+
+## 在发布机打包
+
+运行以下示例需准备 musl 目标和适配的原生交叉编译工具链。也可以直接在相应架构的 Linux musl 构建机上编译。所有命令从 Reign 根目录执行。示例使用本地测试密钥，勿把测试公钥加入生产信任列表。
+
+```sh
+cargo build --locked --release -p reign-package --bin reign-pack
+cargo build --locked --release --target x86_64-unknown-linux-musl -p relay-lab
+umask 077
+work=$(mktemp -d)
+tool=./target/release/reign-pack
+"$tool" keygen --key "$work/publisher.pk8" > "$work/publisher.pub"
+"$tool" pack --key "$work/publisher.pk8" --dir examples/relay-lab \
+  --binary target/x86_64-unknown-linux-musl/release/relay-lab \
+  --target linux-amd64 --out "$work/relay-lab-1.0.0-linux-amd64.reign"
+```
+
+另一种架构用 `aarch64-unknown-linux-musl` 和 `linux-arm64`。Docker 镜像必须使用静态链接入口。开发环境额外支持对应架构的 macOS 单架构原生包。发布工具会解析可执行文件核对 CPU，拒绝把脚本作为服务入口。不要重复使用版本号分发不同制品。
+
+签名包使用 `REIGNPK1` 标识，内层 ZIP 只允许 `service.toml`、`clients.toml`、`bin/server` 和 `platform` 四个条目。末尾为覆盖标识和归档字节的 Ed25519 签名。先验签再解析归档，不把归档里的路径交给文件系统。整包上限 96 MiB，单份清单最多 64 KiB，解压的程序最多 160 MiB。
+
+### 可选发布目录
+
+```sh
+"$tool" catalog --key "$work/publisher.pk8" --sequence 1 \
+  --expires-at "$(( $(date +%s) + 604800 ))" \
+  --out "$work/catalog.rgi" "$work/relay-lab-1.0.0-linux-amd64.reign"
+```
+
+目录工具可以接收多个服务包。只将 `catalog.rgi` 和 `.reign` 包放在同一发布路径，禁止发布密钥目录。将部署端的 `REIGN_CATALOG_URL` 配为目录文件的完整 HTTPS 地址。版本序列须递增。Reign 检查目录签名、时效、历史序列、下载长度、包摘要和目标平台。禁止下载跳转和自定义安装命令。没有在线目录时，可在「服务中心」直接导入同样的签名包。
+
+## 后台操作和恢复规则
+
+- **安装**。核对名称、版本、发布者、摘要、授权范围和回调地址，确认后启动。预览只属于创建它的管理员会话，10 分钟后过期。后台任务在执行和提交时复查管理员状态。
+- **更新**。可等待活动调用结束，也可以主动断开本服务的调用后立即切换。等待时可以取消。涉及客户端、能力或操作变化时撤销原授权，用户重新确认权限。更新不会自动扩大原授权。
+- **失败恢复**。停止旧进程后复制当前业务数据，在副本上启动新进程。注册和探测成功后才提交活动版本和数据指针。提交失败时尝试恢复旧程序与原数据。中断留下的非活动副本依据数据库记录回收。
+- **回滚**。上一个已验证版本和当前版本数据格式相同时可回滚。使用当前数据的副本，保留升级后产生的写入。跨数据版本的直接回滚被禁止，需由产品维护者提供恢复方案。
+- **停用和卸载**。停用时断开服务并撤销相应授权。先停用，再卸载，默认保留业务数据和发布者归属。重装时必须通过发布者、版本与数据兼容性检查。
+- **进程恢复**。异常退出后退避重启，连续 5 次失败暂停自动恢复。持续健康 60 秒后重置失败计数。账号服务继续运行。管理页展示最近 15 条操作，数据库保留最近 1000 条。

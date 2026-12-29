@@ -1,0 +1,120 @@
+#!/bin/sh
+# Only use a fresh, isolated Compose project. The browser adapter is a client
+# on the test host. Reign publishes only the two transports of one Route port.
+set -eu
+cd "$(dirname "$0")/.."
+export REIGN_IMAGE=${1:-reign:0.2.0}
+docker image inspect "$REIGN_IMAGE" >/dev/null
+export REIGN_ROUTE_CHECK=${REIGN_ROUTE_CHECK:-"$PWD/target/debug/examples/route-check"}
+portal=${REIGN_PORTAL:-"$PWD/target/debug/reign-portal"}
+packages=${REIGN_TEST_PACKAGES:-}
+test -x "$portal" && test -x "$REIGN_ROUTE_CHECK" || {
+    echo '先编译测试主机的 reign-portal 和 route-check' >&2
+    exit 1
+}
+module=dist/preferences.wasm
+if [ ! -f "$module" ]; then
+    module=target/wasm32-unknown-unknown/release/preferences.wasm
+fi
+test -f "$module" || { echo '请先编译 preferences 或准备 dist/preferences.wasm' >&2; exit 1; }
+tmp=$(mktemp -d)
+project="reign-check-$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+compose() {
+    if [ -n "${REIGN_TEST_OVERRIDE:-}" ]; then
+        docker compose -p "$project" --project-directory "$tmp" -f "$tmp/compose.yaml" -f "$REIGN_TEST_OVERRIDE" "$@"
+    else
+        docker compose -p "$project" --project-directory "$tmp" -f "$tmp/compose.yaml" "$@"
+    fi
+}
+stop_adapter() {
+    if [ -n "${adapter:-}" ]; then
+        kill "$adapter" 2>/dev/null || :
+        wait "$adapter" 2>/dev/null || :
+        adapter=
+    fi
+}
+cleanup() {
+    stop_adapter
+    if [ -f "$tmp/compose.yaml" ]; then
+        compose down --volumes --timeout 8
+    fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+start_adapter() {
+    "$portal" --profile "$tmp/test.portal" &
+    adapter=$!
+    for i in $(seq 1 50); do
+        kill -0 "$adapter" || return 1
+        if curl --noproxy '*' -sf "$REIGN_ISSUER/health" >/dev/null; then return 0; fi
+        sleep 0.2
+    done
+    return 1
+}
+umask 077
+mkdir -p "$tmp/plugins"
+cp "$module" modules/preferences/preferences.toml "$tmp/plugins/"
+cp reign.toml compose.yaml "$tmp/"
+# Config files must be readable by the unprivileged container user.
+chmod 755 "$tmp/plugins"
+chmod 644 "$tmp/reign.toml" "$tmp/plugins"/*
+ports=$(python3 - <<'PY'
+import socket
+a,b=socket.socket(),socket.socket()
+u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+a.bind(("127.0.0.1",0))
+b.bind(("127.0.0.1",0))
+u.bind(b.getsockname())
+print(a.getsockname()[1],b.getsockname()[1])
+PY
+)
+export REIGN_PORT=${ports% *} REIGN_ROUTE_PORT=${ports#* }
+export REIGN_ISSUER="http://localhost:$REIGN_PORT" REIGN_ROUTE_HOST=127.0.0.1
+export REIGN_PUBLISHERS= REIGN_CATALOG_URL= PYTHONDONTWRITEBYTECODE=1
+if [ -n "$packages" ]; then
+    REIGN_PUBLISHERS=$(cat "$packages/publisher.pub")
+fi
+python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$tmp/password"
+compose config --quiet
+compose run --rm --no-deps --pull never -T reign check </dev/null
+compose run --rm --no-deps --pull never -T reign init < "$tmp/password"
+compose run --rm --no-deps --pull never -T reign portal-create check --management \
+    --address "127.0.0.1:$REIGN_ROUTE_PORT" > "$tmp/test.portal" </dev/null
+compose up -d --no-build --pull never --wait --wait-timeout 70
+id=$(compose ps -q reign)
+docker inspect "$id" | python3 -c '
+import json,sys
+c=json.load(sys.stdin)[0]
+assert set(c["NetworkSettings"]["Ports"]) == {"8788/tcp","8788/udp"}
+assert all(p[0]["HostIp"]=="127.0.0.1" for p in c["NetworkSettings"]["Ports"].values())
+assert c["Config"]["User"]=="10001:10001" and c["HostConfig"]["ReadonlyRootfs"]
+assert c["Config"]["Labels"]["org.opencontainers.image.licenses"]=="AGPL-3.0-only"
+assert not c["HostConfig"]["Privileged"]
+assert not any("docker.sock" in m["Destination"] for m in c["Mounts"])
+print("Route-only ports, license, unprivileged runtime and read-only root OK")
+'
+start_adapter
+python3 -B tests/e2e.py --disposable-port "$REIGN_PORT" < "$tmp/password"
+if [ -n "$packages" ]; then
+    python3 -B tests/services.py --disposable-port "$REIGN_PORT" --releases "$packages" < "$tmp/password"
+fi
+test "$(compose ps -q reign)" = "$id"
+echo 'Service lifecycle kept the original Reign container'
+stop_adapter
+compose up -d --no-build --pull never --force-recreate --wait --wait-timeout 70
+test "$(compose ps -q reign)" != "$id"
+start_adapter
+python3 -B - "$REIGN_ISSUER" "$tmp/password" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "tests")
+from e2e import Browser, SETTINGS
+admin = Browser(sys.argv[1])
+admin.login("admin", Path(sys.argv[2]).read_text().strip())
+data = admin.route(SETTINGS, token=admin.tokens()["access_token"])
+assert data == {"theme": "night", "scale": 1.1, "language": "中文"}
+print("Portal trust, credentials and preferences persisted after container replacement")
+PY
+if [ -n "$packages" ]; then
+    python3 -B tests/services.py --disposable-port "$REIGN_PORT" --reboot < "$tmp/password"
+fi

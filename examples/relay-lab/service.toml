@@ -1,0 +1,68 @@
+manifest_version = 1
+app_id = "relay-lab"
+service_id = "relay-lab"
+name = "Route 联调服务"
+release = "1.0.0"
+min_reign = "0.2.0"
+kind = "service"
+route_major = 1
+api_major = 1
+storage = "service"
+data_version = 1
+isolation = "personal"
+
+[[capabilities]]
+id = "read"
+label = "读取测试记录并使用双向回显"
+
+[[capabilities]]
+id = "write"
+label = "保存测试记录"
+
+[[operations]]
+name = "record.get"
+mode = "unary"
+codec = "json"
+protection = "transport"
+scope = "relay-lab:read"
+request_max = 4096
+response_max = 65536
+deadline_ms = 5000
+retry = "safe"
+
+[[operations]]
+name = "record.put"
+mode = "unary"
+codec = "json"
+protection = "transport"
+scope = "relay-lab:write"
+request_max = 32768
+response_max = 65536
+deadline_ms = 5000
+retry = "never"
+
+[[operations]]
+name = "echo"
+mode = "bidi"
+codec = "json"
+protection = "transport"
+scope = "relay-lab:read"
+message_max = 4194304
+idle_ms = 60000
+lifetime_ms = 3600000
+bytes_per_second = 8388608
+deadline_ms = 5000
+retry = "never"
+
+[[operations]]
+name = "echo.opaque"
+mode = "bidi"
+codec = "bytes"
+protection = "end_to_end"
+scope = "relay-lab:read"
+message_max = 4194304
+idle_ms = 60000
+lifetime_ms = 3600000
+bytes_per_second = 8388608
+deadline_ms = 5000
+retry = "never"

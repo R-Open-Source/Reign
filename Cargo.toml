@@ -1,0 +1,91 @@
+[workspace]
+members = [
+    "crates/reign-client",
+    "crates/reign-module",
+    "crates/reign-package",
+    "crates/reign-portal",
+    "crates/reign-service",
+    "examples/relay-lab",
+    "modules/preferences",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.2.0"
+license = "AGPL-3.0-only"
+repository = "https://github.com/R-Open-Source/Reign"
+edition = "2024"
+rust-version = "1.91"
+
+[workspace.dependencies]
+anyhow = "1"
+axum = "0.8"
+route = { path = "../Route/crates/route" }
+base64 = "0.22"
+semver = { version = "1", features = ["serde"] }
+sha2 = "0.10"
+reign-service = { path = "crates/reign-service" }
+reign-package = { path = "crates/reign-package" }
+clap = { version = "4.6", features = ["derive"] }
+reign-module = { path = "crates/reign-module" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "sync", "io-util", "process"] }
+url = "2.5"
+subtle = "2.6"
+
+[package]
+name = "reign"
+description = "R Open Source account server, Route gateway and managed service host"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+argon2 = { version = "0.6", features = ["zeroize"] }
+axum.workspace = true
+base64.workspace = true
+route.workspace = true
+reign-service.workspace = true
+reign-package.workspace = true
+reign-portal = { path = "crates/reign-portal" }
+tower = { version = "0.5", features = ["util"] }
+reqwest.workspace = true
+semver.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs"] }
+time = "0.3"
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+zeroize = "1"
+
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap.workspace = true
+maud = { version = "0.28", features = ["axum"] }
+rand = "0.9"
+reign-module.workspace = true
+rpassword = "8"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+toml = "1"
+url.workspace = true
+wasmi = { version = "2.0.6", default-features = false, features = ["std", "stable", "validate", "auto-dispatch"] }
+
+[dev-dependencies]
+tempfile = "3"
+wat = "1"
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.release]
+strip = true

@@ -1,0 +1,8 @@
+services:
+  reign:
+    build:
+      context: .
+      additional_contexts:
+        route-sdk: ${ROUTE_SOURCE:-../Route}
+      args:
+        RUST_IMAGE: ${REIGN_RUST_IMAGE:-rust:1.100.1-alpine3.25}
