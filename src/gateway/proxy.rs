@@ -25,6 +25,7 @@ struct Bridge {
     incoming: Mutex<Option<Stream>>,
     credentials: Arc<Mutex<Option<Identity>>>,
     scope: String,
+    actor: String,
     upload: u32,
     download: u32,
 }
@@ -148,6 +149,7 @@ pub async fn admit(
         incoming: Mutex::new(Some(reverse)),
         credentials,
         scope,
+        actor: user.sub.clone(),
         upload,
         download,
     }));
@@ -176,6 +178,58 @@ pub async fn forward(call: Call, stream: &mut Stream) -> Result<()> {
         .as_ref()
         .and_then(|c| c.downcast_ref::<Bridge>())
         .ok_or(Code::Internal)?;
+    let request = call.admission.request_id.clone();
+    let op = call.open.operation.clone();
+    b.running
+        .live
+        .requests
+        .lock()
+        .unwrap()
+        .insert(request.clone(), (b.actor.clone(), op.clone()));
+    let mut trace = Trace {
+        bridge: b,
+        request,
+        op,
+        started: Instant::now(),
+        result: Err(Code::Cancelled),
+    };
+    trace.result = transfer_call(&call, b, stream).await;
+    trace.result
+}
+
+struct Trace<'a> {
+    bridge: &'a Bridge,
+    request: String,
+    op: String,
+    started: Instant,
+    result: Result<()>,
+}
+impl Drop for Trace<'_> {
+    fn drop(&mut self) {
+        let b = self.bridge;
+        b.running
+            .live
+            .requests
+            .lock()
+            .unwrap()
+            .remove(&self.request);
+        let (level, msg) = if self.result.is_ok() {
+            (reign_package::Level::Info, "调用完成")
+        } else {
+            (reign_package::Level::Warn, "调用中断")
+        };
+        let mut line = b.running.live.origin.line("route", level, msg);
+        line.operation = self.op.clone();
+        line.request = self.request.clone();
+        line.actor = b.actor.clone();
+        line.elapsed = Some(self.started.elapsed().as_millis() as i64);
+        if let Err(code) = self.result {
+            line.error = code.as_str().into();
+        }
+        b.app.logs.send(line);
+    }
+}
+async fn transfer_call(call: &Call, b: &Bridge, stream: &mut Stream) -> Result<()> {
     let mut reverse = b.incoming.lock().unwrap().take().ok_or(Code::Internal)?;
     let (request, response) = stream.parts();
     let (outbound, inbound) = reverse.parts();

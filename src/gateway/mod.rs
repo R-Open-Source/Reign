@@ -83,6 +83,7 @@ pub async fn listen(app: Shared, server: Server, internal: bool) {
             let _permit = permit;
             if internal {
                 let host = Arc::new(RegistrationHost {
+                    app: Arc::downgrade(&app),
                     pending: app.gateway.pending.clone(),
                     channel: Default::default(),
                 });

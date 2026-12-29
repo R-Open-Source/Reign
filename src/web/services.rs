@@ -234,6 +234,21 @@ fn review(s: &Session, d: &Description, old: Option<&View>, ticket: &str) -> Htm
                     small{(d.platform)" · "(d.package_bytes.div_ceil(1024))" KiB · Route / "(m.route_major)" · 接口 v"(m.api_major)}
                     small{"最低 Reign 版本 "(m.min_reign)" · 数据格式 "(m.data_version)}
                 }}
+                h3{"服务资源"}
+                @if m.manifest_version==2{
+                    @let policy=m.file_policy();
+                    @let logs=m.logging.unwrap_or_default();
+                    p{"SQLite " @if let Some(v)=m.schema(){"结构版本 " (v)}@else{"未启用"}
+                       " · 文件存储 " @if policy.files{
+                           @if let Some(mb)=policy.max_size_mb{(mb)" MiB"}@else{"不限额"}
+                       }@else{"未启用"}
+                       " · 缓存 " @if policy.cache{(policy.cache_max_mb.unwrap_or(256))" MiB"}@else{"未启用"} }
+                    @if m.database.as_ref().is_some_and(|d|!d.backup_before_migration){
+                        p.warning{"此包关闭了自动迁移前备份，请先手动备份。"}
+                    }
+                    p{"日志 " (logs.level.as_str()) " · " (logs.retention_days) " 天 · " (logs.max_size_mb) " MiB"}
+                    p{"配置 " (m.config.len()) " 项 · 业务审计 " @if m.audit.as_ref().is_some_and(|a|a.enabled){"启用"}@else{"未启用"}}
+                }@else{p{"旧版服务使用独立数据目录。"}}
                 h3{"应用可以申请的权限"}
                 ul.permissions{
                     @for cap in &m.capabilities{li{(cap.label)" "code{(d.id())":"(cap.id)}}}
@@ -254,7 +269,7 @@ fn review(s: &Session, d: &Description, old: Option<&View>, ticket: &str) -> Htm
             section.block{
                 p{"原生服务与 Reign 共享容器的资源和文件访问边界。仅安装你信任的发布者提供的软件。"}
                 @if active{p{"当前有 "(old.map_or(0,|v|v.active))" 条调用。立即更新会断开该服务的连接。权限变更后需要重新登录。"}}
-                @if record.is_some_and(|r|r.active.manifest.data_version!=m.data_version){p.warning{"本次将迁移数据。正式切换后不允许直接降级。"}}
+                @if record.is_some_and(|r|!m.can_rollback_to(&r.active.manifest)){p.warning{"本次将迁移数据。正式切换后不允许直接降级。"}}
                 form.toolbox method="post" action="/admin/services/action"{
                     (fields(s,d.id(),record.map_or(0,|r|r.generation)))
                     input type="hidden" name="ticket" value=(ticket);
@@ -322,6 +337,11 @@ fn dashboard(
                             div.grow{
                                 strong{(m.name)" " (m.release)}
                                 small{(id)" · "(v.active)" 条调用 · 数据格式 "(m.data_version)}
+                                small.service-links{
+                                    a href=(format!("/admin/data?service={id}")){"数据与配置"}
+                                    a href=(format!("/admin/logs?service={id}")){"日志"}
+                                    a href=(format!("/admin/audit?service={id}")){"审计"}
+                                }
                                 @if let Some(error)=&v.error{p.inactive{(error)}}
                             }
                             @if let Some(task)=&v.task{
@@ -338,7 +358,7 @@ fn dashboard(
                                         (fields(s,id,r.generation))
                                         @if r.enabled{button name="action" value="stop"{"停用并断开连接"}}
                                         @if !v.online{button name="action" value="start"{"启动"}}
-                                        @if let Some(old)=r.previous.as_ref().filter(|old|old.manifest.data_version==m.data_version){
+                                        @if let Some(old)=r.previous.as_ref().filter(|old|m.can_rollback_to(&old.manifest)){
                                             button name="action" value="rollback"{"回滚到 "(old.manifest.release)}
                                         }
                                         @if !r.enabled{button.danger name="action" value="uninstall"{"卸载并保留数据"}}

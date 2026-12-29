@@ -3,10 +3,12 @@
 
 //! Service metadata lives in SQLite. Child handles, leases and approvals live only
 //! for one supervisor lifetime. A staged binary never becomes a route by itself.
+pub(crate) mod backup;
 pub mod catalog;
 mod lifecycle;
 mod process;
-mod store;
+pub(crate) mod resources;
+pub(crate) mod store;
 
 use crate::{App, auth::Identity, config::Config, db::Db};
 use anyhow::{Context, Result, ensure};
@@ -32,6 +34,8 @@ pub struct Record {
     pub installed: bool,
     pub generation: u64,
     pub data_id: String,
+    #[serde(default)]
+    pub settings: resources::Settings,
     pub highest: semver::Version,
     pub highest_digest: String,
     pub client_ids: std::collections::BTreeSet<String>,
@@ -108,7 +112,8 @@ pub struct View {
 }
 
 pub struct Manager {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) key: resources::Key,
     slots: RwLock<BTreeMap<String, Slot>>,
     pub staged: Mutex<HashMap<String, catalog::Staged>>,
     pub catalog: RwLock<Option<reign_package::Catalog>>,
@@ -120,7 +125,7 @@ impl Manager {
         let root = cfg.data_dir();
         store::prepare(&root)?;
         let root = root.canonicalize()?;
-        let (records, bytes) = db
+        let (records, bytes, has_backups) = db
             .run(|conn| {
                 let mut stmt = conn.prepare("SELECT service_id,record FROM installed")?;
                 let rows = stmt
@@ -131,7 +136,11 @@ impl Manager {
                         r.get(0)
                     })
                     .optional()?;
-                Ok((rows, catalog))
+                let has_backups =
+                    conn.query_row("SELECT EXISTS(SELECT 1 FROM service_backups)", [], |r| {
+                        r.get::<_, bool>(0)
+                    })?;
+                Ok((rows, catalog, has_backups))
             })
             .await
             .map_err(crate::cli_error)?;
@@ -160,7 +169,17 @@ impl Manager {
                 },
             );
         }
+        let required = has_backups
+            || slots
+                .values()
+                .any(|slot| slot.record.as_ref().is_some_and(|r| !r.settings.is_empty()));
+        let key = if required {
+            resources::Key::existing(&root).context("已有配置或备份，必须恢复原配置密钥")?
+        } else {
+            resources::Key::load(&root)?
+        };
         let manager = Self {
+            key,
             root,
             slots: RwLock::new(slots),
             staged: Mutex::default(),
@@ -169,6 +188,9 @@ impl Manager {
             jobs: Arc::new(Semaphore::new(4)),
         };
         manager.cleanup_orphans()?;
+        backup::reap(db, &manager.root)
+            .await
+            .map_err(crate::cli_error)?;
         store::reap_data(db, &manager.root)
             .await
             .map_err(crate::cli_error)?;
@@ -334,6 +356,19 @@ impl Manager {
                 if d.manifest.release == r.highest {
                     ensure!(r.highest_digest == d.digest, "相同版本摘要发生变化");
                 }
+                let previous = &r.active.manifest;
+                ensure!(
+                    d.manifest.manifest_version >= previous.manifest_version,
+                    "不能退回旧接入规范"
+                );
+                ensure!(
+                    d.manifest.schema() >= previous.schema(),
+                    "禁止丢弃数据库或降低结构版本"
+                );
+                ensure!(
+                    !previous.file_policy().files || d.manifest.file_policy().files,
+                    "禁止静默丢弃已有文件存储"
+                );
                 let old = r.active.manifest.data_version;
                 ensure!(
                     old == d.manifest.data_version || d.manifest.migrate_from.contains(&old),

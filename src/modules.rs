@@ -214,7 +214,20 @@ impl App {
         if registry.keys().any(|id| self.managed.reserved(id)) {
             return Err(Error::bad("模块 ID 与受管服务冲突。"));
         }
-        self.db.run(move |db| session.check(db)).await?;
+        self.db
+            .write(move |db| {
+                session.check(db)?;
+                crate::audit::record(
+                    db,
+                    &session.user.username,
+                    "reign",
+                    "modules.reload",
+                    "success",
+                    "",
+                )?;
+                Ok(())
+            })
+            .await?;
         *self.modules.write().unwrap() = Arc::new(registry);
         Ok(())
     }

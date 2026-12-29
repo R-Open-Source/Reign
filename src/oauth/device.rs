@@ -147,14 +147,23 @@ pub(super) async fn decide(
     app.db
         .write(move |tx| {
             session.check(tx)?;
-            let changed = tx.execute(
-                "UPDATE devices SET user_id=?1,denied=?2 WHERE user_code_hash=?3 AND
-             expires>unixepoch() AND user_id IS NULL AND NOT denied",
-                params![session.user.id, !allow, digest(&normalized(&form.ticket))],
+            let client: String = tx
+                .query_row(
+                    "UPDATE devices SET user_id=?1,denied=?2 WHERE user_code_hash=?3 AND
+             expires>unixepoch() AND user_id IS NULL AND NOT denied RETURNING client_id",
+                    params![session.user.id, !allow, digest(&normalized(&form.ticket))],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| Error::bad("授权码无效、已使用或已过期。"))?;
+            crate::audit::record(
+                tx,
+                &session.user.username,
+                "reign",
+                "oauth.device",
+                if allow { "success" } else { "denied" },
+                &client,
             )?;
-            if changed != 1 {
-                return Err(Error::bad("授权码无效、已使用或已过期。"));
-            }
             Ok(())
         })
         .await?;

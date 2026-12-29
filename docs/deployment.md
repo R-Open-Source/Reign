@@ -1,4 +1,4 @@
-# Reign 0.3 预发布版的部署与验收
+# Reign 0.4 预发布版的部署与验收
 
 ## 私有网络
 
@@ -39,7 +39,7 @@ REIGN_PUBLISHERS=替换为发布公钥
 
 | 配置 | 默认值及说明 |
 | --- | --- |
-| `REIGN_IMAGE` | `reign:0.3.0-pre.1` |
+| `REIGN_IMAGE` | `reign:0.4.0-pre.1` |
 | `REIGN_ROUTE_HOST` | `127.0.0.1`，仅允许宿主机本地连接。跨机器使用时换为私有接口 IP |
 | `REIGN_ROUTE_PORT` | `8788`，宿主机的 TCP 与 UDP 端口。设备入口使用相同的端口 |
 | `REIGN_PORT` | `8780`，浏览器设备的回环端口。不会发布为 Docker 主机端口 |
@@ -56,8 +56,8 @@ REIGN_PUBLISHERS=替换为发布公钥
 # 在交付目录中核对文件。macOS 可用 shasum -a 256 -c SHA256SUMS
 sha256sum -c SHA256SUMS
 cd deploy
-docker load -i ../reign-0.3.0-pre.1-linux-amd64.tar
-# ARM64 主机使用 ../reign-0.3.0-pre.1-linux-arm64.tar
+docker load -i ../reign-0.4.0-pre.1-linux-amd64.tar
+# ARM64 主机使用 ../reign-0.4.0-pre.1-linux-arm64.tar
 docker compose config --quiet
 docker compose run --rm --no-deps --pull never reign check
 docker compose run --rm --no-deps --pull never reign init admin
@@ -66,7 +66,7 @@ docker compose exec reign /reign health
 docker compose ps
 ```
 
-两种镜像均标记为 `reign:0.3.0-pre.1`，同一台主机只导入所需架构。首次初始化请交互输入管理员密码，之后无需再运行 `init`。原生服务安装或更新在网页上完成。
+两种镜像均标记为 `reign:0.4.0-pre.1`，同一台主机只导入所需架构。首次初始化请交互输入管理员密码，之后无需再运行 `init`。原生服务安装或更新在网页上完成。
 
 ### 从另一台设备连接
 
@@ -93,10 +93,11 @@ docker compose exec reign /reign reset-password admin
 
 ## 备份与升级
 
+- 0.4 提供 `backup`、`verify-backup` 和 `restore`。优先阅读[数据、日志和恢复操作手册](recovery.md)。整卷操作与在线服务互斥。恢复需要空卷、相同 issuer 及相应的签名信任配置。还要升级管理设备上的 `reign-portal`，旧入口程序没有新管理页的 Route 操作。
 - 停止 Reign 后备份完整的 `/data` 卷、`reign.toml`、`.env` 和可选 `plugins/`。卷包含账号库、信任根私钥、服务快照、制品和业务数据，应按敏感数据保管。另行备份发布私钥。不要用 `docker compose down -v` 升级。
 - 0.1.0 升级时保留 Compose 项目名、账号卷和 issuer。首次建立 Route 身份会清除旧会话和旧令牌，用户及 Wasm 存储保留。新版数据库不允许直接降级。恢复旧版时使用升级前的完整备份。
 - 新镜像导入后，在同一项目执行 `docker compose up -d --no-build --pull never --wait`。确认 `/reign health`、账号登录和受管服务状态。首次改为私有入口还需签发设备文件。
-- 核心镜像更新和单个软件服务的版本切换是两项操作。后者见[接入与发布](services.md)。更新服务时会复制数据目录，须预留当前业务数据、候选包和解压后的程序所需空间。
+- 核心镜像更新和单个软件服务的版本切换是两项操作。后者见[接入与发布](services.md)。更新需要候选数据副本、制品和解压空间。SDK 发布的只读文件可共享硬链接，跨文件系统或不支持硬链接时会复制。手动备份和整卷备份独立复制。
 
 ## 从源码构建和测试
 
@@ -109,7 +110,7 @@ rustup target add wasm32-unknown-unknown
 REIGN_PACK="$PWD/target/release/reign-pack" python3 -B tests/services.py --browser
 
 docker compose -f compose.yaml -f compose.build.yaml build
-./scripts/test-image.sh reign:0.3.0-pre.1
+./scripts/test-image.sh reign:0.4.0-pre.1
 ./scripts/package.sh
 ```
 
@@ -120,7 +121,7 @@ work=$(mktemp -d)
 REIGN_PACK="$PWD/target/release/reign-pack" python3 -B tests/services.py \
   --build-for linux-amd64 --program target/x86_64-unknown-linux-musl/release/relay-lab \
   --releases "$work"
-REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh reign:0.3.0-pre.1
+REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh reign:0.4.0-pre.1
 ```
 
 在 ARM64 目标上把两个架构名换成 `linux-arm64` 和 `aarch64-unknown-linux-musl`。完成后删除这次创建的样例目录。镜像测试使用随机 Compose 项目名和独立卷，会核对端口、权限、OAuth、Route、服务安装、恢复及重建持久性。

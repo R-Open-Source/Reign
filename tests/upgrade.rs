@@ -42,7 +42,7 @@ fn v1_upgrade_preserves_accounts_and_data_and_invalidates_legacy_grants() {
         assert_eq!(profile.issuer, "http://localhost:8780");
         let db = Connection::open(&path).unwrap();
         let number = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
-        assert_eq!(number("PRAGMA user_version"), 2);
+        assert_eq!(number("PRAGMA user_version"), 3);
         assert_eq!(
             number(
                 "SELECT count(*) FROM users WHERE admin=1 AND password_hash='old-password-hash'"

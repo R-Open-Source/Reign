@@ -22,16 +22,49 @@ impl Db {
         db.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
         )?;
+        Self::migrate(&mut db)?;
+        Ok(Self(Arc::new(Mutex::new(db))))
+    }
+
+    pub fn migrate(db: &mut Connection) -> anyhow::Result<()> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 2, "数据库版本过新，拒绝降级");
+        ensure!(version <= 3, "数据库版本过新，拒绝降级");
         if version == 0 {
             tx.execute_batch(include_str!("schema.sql"))?;
         }
         if version < 2 {
             tx.execute_batch(include_str!("services.sql"))?;
         }
+        if version < 3 {
+            tx.execute_batch(include_str!("resources.sql"))?;
+        }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// WAL readers are independent from the writer queue. A keyword search
+    /// cannot hold the mutex used for authentication, audits or ingestion.
+    pub fn reader(path: &Path) -> anyhow::Result<Self> {
+        use rusqlite::OpenFlags;
+        let db = Connection::open_with_flags(
+            path.canonicalize()?,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(Duration::from_secs(3))?;
+        db.execute_batch("PRAGMA trusted_schema=OFF;PRAGMA query_only=ON;")?;
+        Ok(Self(Arc::new(Mutex::new(db))))
+    }
+    pub(crate) fn journal(path: &Path) -> anyhow::Result<Self> {
+        use rusqlite::OpenFlags;
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(Duration::from_secs(3))?;
+        db.execute_batch(include_str!("journal.sql"))?;
         Ok(Self(Arc::new(Mutex::new(db))))
     }
 

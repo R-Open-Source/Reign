@@ -1,15 +1,61 @@
-manifest_version = 1
+manifest_version = 2
 app_id = "relay-lab"
 service_id = "relay-lab"
 name = "Route 联调服务"
 release = "1.0.0"
-min_reign = "0.2.0"
+min_reign = "0.4.0-pre.1"
 kind = "service"
 route_major = 1
 api_major = 1
-storage = "service"
-data_version = 1
+data_version = 2
+migrate_from = [1]
 isolation = "personal"
+
+[database]
+engine = "sqlite"
+schema_version = 1
+backup_before_migration = true
+
+[storage]
+files = true
+cache = true
+max_size_mb = 32
+cache_max_mb = 4
+
+[logging]
+level = "info"
+retention_days = 14
+max_size_mb = 16
+
+[audit]
+enabled = true
+
+[config.label]
+kind = "string"
+label = "记录标签"
+default = "个人记录"
+
+[config.read_only]
+kind = "boolean"
+label = "只读模式"
+default = false
+
+[config.max_bytes]
+kind = "integer"
+label = "单条记录上限（字节）"
+default = 32768
+min = 128
+max = 32768
+
+[config.output]
+kind = "choice"
+label = "文件格式"
+choices = ["compact", "pretty"]
+default = "compact"
+
+[config.access_key]
+kind = "secret"
+label = "可选的业务密钥"
 
 [[capabilities]]
 id = "read"

@@ -28,12 +28,16 @@ def copy(src, dest, executable=False):
 def bundle(args, version, folder):
     for name in ("LICENSE", "ROUTE-EXCEPTION"):
         copy(ROOT / name, folder / name)
+    # Keep the operational recovery steps accessible during a network outage.
+    copy(ROOT / "docs/recovery.md", folder / "RECOVERY.md")
     for name in ("UPSTREAM", "BINARY-LICENSE", "THIRD-PARTY-NOTICES"):
         copy(SDK / name, folder / "route-sdk" / name)
     (folder / "SOURCE").write_text(
         f"Reign v{version}\n"
         f"https://github.com/R-Open-Source/Reign/tree/v{version}\n"
         f"https://github.com/R-Open-Source/Reign/blob/v{version}/docs/deployment.md\n"
+        f"https://github.com/R-Open-Source/Reign/blob/v{version}/docs/integration.md\n"
+        "Offline backup and restore instructions are in RECOVERY.md.\n"
         "See LICENSE and ROUTE-EXCEPTION. The runtime license is in route-sdk/.\n",
         encoding="utf-8",
     )

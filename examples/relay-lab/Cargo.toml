@@ -10,5 +10,6 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 reign-service.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

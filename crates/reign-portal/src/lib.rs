@@ -94,6 +94,16 @@ endpoints! {
     GET "/identity.svg" => "assets.identity",
     GET "/mark.svg" => "assets.mark",
     GET "/services.js" => "assets.services",
+    GET "/resources.js" => "assets.resources",
+    GET "/admin/data" => "data.list",
+    POST "/admin/data/action" => "data.change",
+    POST "/admin/data/config" => "data.configure",
+    GET "/admin/logs" => "logs.view",
+    POST "/admin/logs/policy" => "logs.policy",
+    GET "/admin/logs/download" => "logs.download",
+    GET "/admin/logs/diagnostic" => "logs.diagnostic",
+    GET "/admin/audit" => "audit.view",
+    GET "/admin/audit/download" => "audit.download",
     GET "/admin/users" => "users.list",
     POST "/admin/users" => "users.create",
     POST "/admin/users/access" => "users.access",
@@ -164,6 +174,7 @@ pub fn allowed_header(name: &str) -> bool {
     matches!(
         name,
         "content-type"
+            | "content-disposition"
             | "set-cookie"
             | "location"
             | "cache-control"

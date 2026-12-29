@@ -119,7 +119,16 @@ fn device(tx: &Transaction, app: &App, client: &Client, req: &TokenRequest) -> R
 }
 
 fn replay(tx: &Transaction, id: &str) -> Result<Response> {
-    tx.execute("DELETE FROM grants WHERE id=?1", [id])?;
+    let grant = tx
+        .query_row(
+            "DELETE FROM grants WHERE id=?1 RETURNING user_id,client_id",
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    if let Some((user, client)) = grant {
+        crate::audit::record(tx, &user, "reign", "oauth.replay", "denied", &client)?;
+    }
     // Returning Err here would roll back the revocation.
     Ok(GRANT.into_response())
 }
@@ -185,6 +194,7 @@ fn issue(
     if created != 1 {
         return Err(GRANT);
     }
+    crate::audit::record(tx, user, "reign", "grant.issue", "success", &client.id)?;
     tokens(tx, id, scope, access, offline)
 }
 
@@ -227,11 +237,24 @@ pub(super) async fn revoke(
     app.oauth_client(&form.client_id)?;
     app.db
         .write(move |tx| {
-            tx.execute(
-                "DELETE FROM grants WHERE client_id=?1 AND (access_hash=?2 OR id IN
-             (SELECT grant_id FROM refresh_tokens WHERE hash=?2))",
-                params![form.client_id, digest(&form.token)],
-            )?;
+            let actor: Option<String> = tx
+                .query_row(
+                    "DELETE FROM grants WHERE client_id=?1 AND (access_hash=?2 OR id IN
+             (SELECT grant_id FROM refresh_tokens WHERE hash=?2)) RETURNING user_id",
+                    params![form.client_id, digest(&form.token)],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(user) = actor {
+                crate::audit::record(
+                    tx,
+                    &user,
+                    "reign",
+                    "grant.revoke",
+                    "success",
+                    &form.client_id,
+                )?;
+            }
             Ok(StatusCode::OK)
         })
         .await

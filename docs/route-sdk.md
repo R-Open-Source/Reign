@@ -1,6 +1,6 @@
 # 从公开仓库构建 Reign
 
-Reign `0.3.0-pre.1` 使用 [Route-SDK v1.0.0-pre.2](https://github.com/R-Open-Source/Route-SDK/releases/tag/v1.0.0-pre.2)。构建机只需克隆 Reign。服务端、客户端、本机入口和受管服务使用同一套 C ABI v1。公开 Rust 绑定和头文件固定在 [vendor/route-sdk](../vendor/route-sdk)，对应的上游提交和发行地址见 [UPSTREAM](../vendor/route-sdk/UPSTREAM)。私有协议实现以静态库形式链接。
+Reign `0.4.0-pre.1` 使用 [Route-SDK v1.0.0-pre.2](https://github.com/R-Open-Source/Route-SDK/releases/tag/v1.0.0-pre.2)。构建机只需克隆 Reign。服务端、客户端、本机入口和受管服务使用同一套 C ABI v1。公开 Rust 绑定和头文件固定在 [vendor/route-sdk](../vendor/route-sdk)，对应的上游提交和发行地址见 [UPSTREAM](../vendor/route-sdk/UPSTREAM)。私有协议实现以静态库形式链接。
 
 ## 首次构建
 
@@ -44,6 +44,8 @@ docker compose -f compose.yaml -f compose.build.yaml build
 ARM64 使用 `route-aarch64-unknown-linux-musl.gz`。缺少对应文件时会自动联网。若要求整个镜像构建离线，先准备含所需工具链及 Cargo 缓存的构建镜像，指定 `REIGN_RUST_IMAGE`。也可用[预编译主程序打包](deployment.md#从源码构建和测试)。
 
 ## 接入应用
+
+数据库、文件、配置、日志和业务审计由 `reign-service` v0.4.0-pre.1 提供。接入时使用[服务 SDK 与清单 v2](integration.md)。这些能力复用当前的内部连接，不需要升级 Route C ABI，也不要求私有仓库访问权限。
 
 `reign_client::route` 和 `reign_service::route` 已导出配套的公开绑定。应用引用这些类型即可，不需要再添加对私有 SDK 的依赖。已有应用如果同时引入不同来源的 Route，会遇到重复链接或类型不匹配。迁移时去掉单独的旧依赖，例如在使用客户端 SDK 的模块中加入以下声明。
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
 
-use super::{Live, Manager, Record, catalog::Staged, store};
+use super::{Live, Manager, Record, backup, catalog::Staged, resources, store};
 use crate::{
     Shared,
     auth::{Session, secret},
@@ -20,6 +20,10 @@ pub enum Action {
     Start,
     Stop,
     Rollback,
+    Configure(resources::Settings),
+    Backup,
+    Restore(Box<backup::Backup>),
+    ClearCache,
     Uninstall,
     Recover,
 }
@@ -32,6 +36,10 @@ impl Action {
             Self::Rollback => "回滚",
             Self::Uninstall => "卸载",
             Self::Recover => "恢复进程",
+            Self::Configure(_) => "更新配置",
+            Self::Backup => "手动备份",
+            Self::Restore(_) => "恢复备份",
+            Self::ClearCache => "清理缓存",
         }
     }
 }
@@ -50,6 +58,7 @@ fn transition(old: Option<&Record>, action: &Action) -> anyhow::Result<Record> {
                 .flat_map(|r| r.client_ids.iter().cloned())
                 .chain(info.clients.iter().map(|c| c.id.clone()))
                 .collect(),
+            settings: old.map(|r| r.settings.clone()).unwrap_or_default(),
             active: info,
             previous: old.filter(|r| r.installed).map(|r| r.active.clone()),
             data_id: secret(),
@@ -69,11 +78,27 @@ fn transition(old: Option<&Record>, action: &Action) -> anyhow::Result<Record> {
         Action::Rollback => {
             let previous = record.previous.take().context("没有上一版")?;
             ensure!(
-                previous.manifest.data_version == record.active.manifest.data_version,
+                record.active.manifest.can_rollback_to(&previous.manifest),
                 "数据格式不同，不能自动回滚"
             );
             record.active = previous;
             record.enabled = true;
+            record.data_id = secret();
+        }
+        Action::Configure(values) => {
+            record.settings = values.clone();
+            if record.enabled {
+                record.data_id = secret();
+            }
+        }
+        Action::Backup => {}
+        Action::ClearCache => ensure!(
+            record.active.manifest.file_policy().cache && !record.enabled,
+            "须先停用声明了缓存的服务"
+        ),
+        Action::Restore(b) => {
+            ensure!(b.compatible(&record), "备份与已安装服务不兼容");
+            record.settings = b.settings.clone();
             record.data_id = secret();
         }
         Action::Recover => {
@@ -138,6 +163,10 @@ impl Manager {
             }
             let next = transition(slot.record.as_ref(), &action)
                 .map_err(|_| Error::bad("服务状态或数据版本不允许该操作。"))?;
+            app.managed
+                .key
+                .resolve(&next.active.manifest, &next.settings)
+                .map_err(|_| Error::bad("服务配置与当前清单不兼容。"))?;
             if next.active.id() != id {
                 return Err(Error::forbidden());
             }
@@ -155,6 +184,7 @@ impl Manager {
             if let Action::Install(staged) = &action {
                 let _ = std::fs::remove_file(&staged.path);
             }
+            let success = result.is_ok();
             let outcome = match result {
                 Ok(()) => format!("已完成 · {}", next.active.manifest.release),
                 Err(e) => {
@@ -183,7 +213,7 @@ impl Manager {
                         && let Some(prev) = old.as_ref().filter(|r| r.installed && r.enabled)
                     {
                         app.managed.phase(&id, "恢复旧版本");
-                        if let Ok(live) = Live::start(&app, prev).await {
+                        if let Ok(live) = Live::start(&app, prev, resources::Mode::Existing).await {
                             let mut slots = app.managed.slots.write().unwrap();
                             let slot = slots.get_mut(&id).unwrap();
                             slot.live = Some(live);
@@ -216,12 +246,31 @@ impl Manager {
             let label = action.label();
             let digest = next.active.digest.clone();
             let elapsed = started.elapsed().as_millis() as i64;
+            let origin = crate::journal::Origin {
+                service: id.clone(),
+                release: next.active.manifest.release.to_string(),
+                instance: String::new(),
+            };
+            let mut line = origin.line(
+                "host",
+                if success {
+                    reign_package::Level::Info
+                } else {
+                    reign_package::Level::Error
+                },
+                &outcome,
+            );
+            line.operation = label.to_owned();
+            line.actor = by.clone();
+            line.elapsed = Some(elapsed);
+            app.logs.send(line);
             if let Err(error) = app.db.write(move |tx| {
                 tx.execute(
                     "INSERT INTO service_events(actor,service_id,action,result,package_digest,elapsed_ms)
                      VALUES(?1,?2,?3,?4,?5,?6)",
                     params![by, service, label, outcome, digest, elapsed],
                 )?;
+                if !success{crate::audit::record(tx,&by,&service,label,"failure",&digest)?;}
                 tx.execute("DELETE FROM service_events WHERE id <= (SELECT max(id)-1000 FROM service_events)", [])?;
                 Ok(())
             }).await {
@@ -366,6 +415,11 @@ async fn change(
     {
         store::remove_package(&manager.root, &next.active.digest);
     }
+    if result.is_err()
+        && let Err(e) = backup::reap(&app.db, &manager.root).await
+    {
+        eprintln!("清理未完成的备份失败 {}", crate::cli_error(e));
+    }
     if let Err(e) = store::reap_data(&app.db, &manager.root).await {
         eprintln!("恢复点清理失败 {}", crate::cli_error(e));
     }
@@ -391,7 +445,48 @@ async fn apply_change(
         manager.phase(id, "校验制品");
         store::promote(&manager.root, &next.active, &staged.path)?;
     }
-    let replacing = matches!(action, Action::Install(_) | Action::Rollback);
+    let replacing = old.is_none_or(|r| r.data_id != next.data_id);
+    if let Some(before) = old {
+        let a = &before.active.manifest;
+        let b = &next.active.manifest;
+        let migrating = a.data_version != b.data_version
+            || a.schema() != b.schema()
+            || a.manifest_version != b.manifest_version;
+        let reason = match action {
+            Action::Backup => Some("manual"),
+            Action::Restore(_) => Some("before-restore"),
+            Action::Install(_)
+                if migrating
+                    && b.database
+                        .as_ref()
+                        .is_none_or(|db| db.backup_before_migration) =>
+            {
+                Some("before-migration")
+            }
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            manager.phase(id, "创建备份");
+            backup::create(
+                app,
+                before,
+                admin.as_ref().ok_or_else(Error::forbidden)?,
+                reason,
+            )
+            .await?;
+        }
+        if matches!(action, Action::ClearCache) {
+            let cache = resources::cache(&manager.root, id)?;
+            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                if cache.try_exists()? {
+                    resources::directory(&cache, false)?;
+                    std::fs::remove_dir_all(&cache)?;
+                }
+                resources::directory(&cache, true)
+            })
+            .await??;
+        }
+    }
     if replacing {
         manager.phase(id, "创建数据恢复点");
         let root = manager.root.clone();
@@ -408,17 +503,45 @@ async fn apply_change(
                 Ok(())
             })
             .await?;
-        tokio::task::spawn_blocking(move || store::stage_data(&root, before.as_ref(), &after))
-            .await??;
+        let restore = if let Action::Restore(b) = action {
+            Some(b.clone())
+        } else {
+            None
+        };
+        tokio::task::spawn_blocking(move || match restore {
+            Some(b) => backup::restore(&root, &b, &after),
+            None => store::stage_data(&root, before.as_ref(), &after),
+        })
+        .await??;
     }
     recheck(app, admin).await?;
-    let live = if next.enabled {
+    let migrating = matches!(action, Action::Restore(b) if b.needs_migration(next));
+    let live = if next.enabled || migrating {
         manager.phase(id, "注册与健康检查");
-        Some(Live::start(app, next).await?)
+        let mode = match action {
+            Action::Install(_) => resources::Mode::Upgrade(old.map(|r| {
+                let m = &r.active.manifest;
+                reign_service::PreviousData {
+                    manifest_version: m.manifest_version,
+                    data_version: m.data_version,
+                    schema_version: m.schema(),
+                    restoring: false,
+                }
+            })),
+            Action::Restore(b) => resources::Mode::Upgrade(Some(b.source())),
+            _ => resources::Mode::Existing,
+        };
+        let candidate = Live::start(app, next, mode).await?;
+        if next.enabled {
+            Some(candidate)
+        } else {
+            candidate.stop().await?;
+            None
+        }
     } else {
         None
     };
-    let committed = commit(app, admin, old, next).await;
+    let committed = commit(app, admin, old, next, action).await;
     if let Err(e) = committed {
         if let Some(live) = live {
             let _ = live.stop().await;
@@ -437,6 +560,8 @@ async fn apply_change(
             slot.failures = 0;
         }
     }
+    app.logs
+        .defaults(id, next.active.manifest.logging.unwrap_or_default());
     if let Some(prev) = old {
         for digest in
             std::iter::once(&prev.active.digest).chain(prev.previous.as_ref().map(|p| &p.digest))
@@ -457,7 +582,15 @@ async fn commit(
     admin: &Option<Session>,
     old: Option<&Record>,
     next: &Record,
+    action: &Action,
 ) -> Result<()> {
+    let restore = matches!(action, Action::Restore(_));
+    let label = action.label();
+    let target = match action {
+        Action::Restore(b) => b.id.clone(),
+        _ => next.active.digest.clone(),
+    };
+    let by = actor(admin);
     let json = serde_json::to_string(next).context("安装记录序列化失败")?;
     let next = next.clone();
     let old = old.cloned();
@@ -469,6 +602,7 @@ async fn commit(
             }
             if let Some(prev) = old {
                 if !next.enabled
+                    || restore
                     || prev.active.clients != next.active.clients
                     || prev.active.manifest.capabilities != next.active.manifest.capabilities
                     || prev.active.manifest.operations != next.active.manifest.operations
@@ -499,6 +633,7 @@ async fn commit(
                 "DELETE FROM inactive_data WHERE service_id=?1 AND data_id=?2",
                 params![next.active.id(), next.data_id],
             )?;
+            crate::audit::record(tx, &by, next.active.id(), label, "success", &target)?;
             tx.execute(
                 "INSERT OR REPLACE INTO installed(service_id,record) VALUES(?1,?2)",
                 params![next.active.id(), json],
