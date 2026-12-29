@@ -1,6 +1,6 @@
 services:
   reign:
-    image: ${REIGN_IMAGE:-reign:0.2.0}
+    image: ${REIGN_IMAGE:-reign:0.3.0-pre.1}
     init: true
     restart: unless-stopped
     stop_grace_period: 60s

@@ -14,12 +14,7 @@ case "$source_stage" in
 esac
 for arch in amd64 arm64; do
   file="reign-$version-linux-$arch.tar"
-  if [ "$source_stage" = builder ]; then
-    set -- --build-context "route-sdk=${ROUTE_SOURCE:-../Route}"
-  else
-    set --
-  fi
-  docker buildx build "$@" --platform "linux/$arch" \
+  docker buildx build --platform "linux/$arch" \
     --build-arg "SOURCE=$source_stage" \
     --build-arg "RUST_IMAGE=${REIGN_RUST_IMAGE:-rust:1.100.1-alpine3.25}" \
     --tag "reign:$version" --provenance=false \

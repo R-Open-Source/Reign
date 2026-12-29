@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
+
 //! OAuth 2.0 public client for native R Open Source apps.
 //! The caller owns persistence. Keep refresh tokens in the OS credential store.
 use anyhow::{Context, Result, ensure};

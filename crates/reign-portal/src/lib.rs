@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
+
 //! The browser uses a local loopback adapter. The only remote wire operations
 //! are explicit, bounded Route calls. There is no target URL or generic proxy.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};

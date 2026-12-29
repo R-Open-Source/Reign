@@ -2,7 +2,7 @@
 
 R Open Source 的统一账号与服务端框架。部署一个 Reign 容器，在「服务中心」安装、更新和停用各软件的服务端。每个软件仍在自己的仓库发版。安装新版本无需改 Compose、增加业务端口或重启 Reign。
 
-当前版本为 **0.2.0**，使用 Rust、SQLite 和 Route/1。提供 Linux amd64 和 arm64 镜像构建。原生服务以受管进程运行，小型模块还可使用 Wasm。
+当前为预发布版 [0.3.0-pre.1](https://github.com/R-Open-Source/Reign/releases/tag/v0.3.0-pre.1)，使用 Rust、SQLite 和 Route/1。提供 Linux amd64 和 arm64 镜像构建。原生服务以受管进程运行，小型模块还可使用 Wasm。
 
 ## 私有部署
 
@@ -19,12 +19,11 @@ R Open Source 的统一账号与服务端框架。部署一个 Reign 容器，�
 
 ### 1. 准备镜像和客户端
 
-源码构建需要同级目录中的 Route SDK。此仓库只包含 Reign 的实现和接入示例。需具备 [Route 仓库](https://github.com/R-Open-Source/Route)的读取权限。目录应为 `Reign/` 和 `Route/`，或为 Docker 构建单独设置 `ROUTE_SOURCE`。
+只需克隆 Reign。Cargo 和 Docker 会按目标平台自动下载 [Route-SDK v1.0.0-pre.2](https://github.com/R-Open-Source/Route-SDK/releases/tag/v1.0.0-pre.2) 的静态库，验证 Ed25519 签名清单和文件哈希后链接。无需 GitHub 令牌或私有 Route 仓库权限。断网构建见[缓存与离线用法](docs/route-sdk.md)。
 
 ```sh
-# 在 Reign 根目录执行。前两行只在缺少 SDK 时执行
-git clone https://github.com/R-Open-Source/Route.git ../Route
-git -C ../Route checkout 1b741b30928817d6e08c51dac39c8352db4711c0
+git clone https://github.com/R-Open-Source/Reign.git
+cd Reign
 
 # 在 Docker 主机构建当前架构
 docker compose -f compose.yaml -f compose.build.yaml build
@@ -33,7 +32,7 @@ docker compose -f compose.yaml -f compose.build.yaml build
 cargo build --release --locked -p reign-portal -p reign-client -p reign-package --bins
 ```
 
-已有离线交付包时，进入包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录，执行 `docker load -i ../reign-0.2.0-linux-amd64.tar`，ARM64 主机换用 `arm64`。本机工具也可直接使用与设备匹配的预编译版本。
+使用[预发布下载](https://github.com/R-Open-Source/Reign/releases/tag/v0.3.0-pre.1)中的离线包时，解压后进入包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录，执行 `docker load -i ../reign-0.3.0-pre.1-linux-amd64.tar`，ARM64 主机换用 `arm64`。本机可使用与设备匹配的预编译工具。下文的 `./target/release/` 路径换成工具包的 `./bin/` 即可。
 
 ### 2. 启动一个实例
 
@@ -87,4 +86,4 @@ docker compose exec -T reign /reign portal-create workstation \
 
 ## 许可
 
-Copyright © 2026 AyasukaRan · [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`)。第三方组件及独立 SDK 遵循各自许可。
+Copyright © 2026 AyasukaRan · [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`)。Reign 和公开的 Route SDK 绑定适用 AGPLv3，附 [Route 链接许可](ROUTE-EXCEPTION)。Route 运行库的实现保持私有。分发时请保留[二进制许可](vendor/route-sdk/BINARY-LICENSE)、[第三方声明](vendor/route-sdk/THIRD-PARTY-NOTICES)和[运行库版本](vendor/route-sdk/UPSTREAM)，并按许可提供公开部分对应的完整源码。

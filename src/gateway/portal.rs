@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
+
 //! Private browser access on the public Route listener. Device admission and
 //! browser account privileges are independent. Only enumerated operations
 //! can reach the in-process account handlers, never an external target.

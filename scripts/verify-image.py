@@ -49,9 +49,24 @@ def check(archive, arch, version, binary):
             "data/.keep",
             "plugins/.keep",
             "LICENSE",
+            "ROUTE-EXCEPTION",
+            "route-sdk/BINARY-LICENSE",
+            "route-sdk/THIRD-PARTY-NOTICES",
+            "route-sdk/UPSTREAM",
         }, sorted(files)
-        assert files["LICENSE"] == (ROOT / "LICENSE").read_bytes()
+        for name in ["LICENSE", "ROUTE-EXCEPTION"]:
+            assert files[name] == (ROOT / name).read_bytes()
+        for name in ["BINARY-LICENSE", "THIRD-PARTY-NOTICES", "UPSTREAM"]:
+            assert (
+                files[f"route-sdk/{name}"]
+                == (ROOT / "vendor" / "route-sdk" / name).read_bytes()
+            )
         assert files["reign.toml"] == (ROOT / "reign.toml").read_bytes()
+        header = files["reign"][:20]
+        assert header[:6] == b"\x7fELF\x02\x01"
+        assert (
+            int.from_bytes(header[18:20], "little") == {"amd64": 62, "arm64": 183}[arch]
+        )
         if binary:
             assert files["reign"] == Path(binary).read_bytes()
         print(f"Verified {archive.name} · linux/{arch} · {len(files['reign'])} bytes")

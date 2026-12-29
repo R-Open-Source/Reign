@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
+
 [workspace]
 members = [
     "crates/reign-client",
@@ -8,10 +11,11 @@ members = [
     "examples/relay-lab",
     "modules/preferences",
 ]
+exclude = ["vendor/route-sdk"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0-pre.1"
 license = "AGPL-3.0-only"
 repository = "https://github.com/R-Open-Source/Reign"
 edition = "2024"
@@ -20,7 +24,7 @@ rust-version = "1.91"
 [workspace.dependencies]
 anyhow = "1"
 axum = "0.8"
-route = { path = "../Route/crates/route" }
+route = { package = "route-sdk", version = "=1.0.0-pre.2", path = "vendor/route-sdk" }
 base64 = "0.22"
 semver = { version = "1", features = ["serde"] }
 sha2 = "0.10"

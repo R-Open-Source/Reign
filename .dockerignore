@@ -1,5 +1,12 @@
 **
 !LICENSE
+!ROUTE-EXCEPTION
+!vendor/
+!vendor/route-sdk/
+!vendor/route-sdk/**
+!docker/route-sdk/
+!docker/route-sdk/.gitkeep
+!docker/route-sdk/route-*-unknown-linux-musl.gz
 !Cargo.toml
 !Cargo.lock
 !src/

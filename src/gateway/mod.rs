@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
+
 //! Reign is the Route authentication and authorization host. All product data
 //! travels on Route connections. Only browser/OAuth control endpoints use HTTP.
 mod client;

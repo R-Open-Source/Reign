@@ -3,7 +3,7 @@
 # on the test host. Reign publishes only the two transports of one Route port.
 set -eu
 cd "$(dirname "$0")/.."
-export REIGN_IMAGE=${1:-reign:0.2.0}
+export REIGN_IMAGE=${1:-reign:0.3.0-pre.1}
 docker image inspect "$REIGN_IMAGE" >/dev/null
 export REIGN_ROUTE_CHECK=${REIGN_ROUTE_CHECK:-"$PWD/target/debug/examples/route-check"}
 portal=${REIGN_PORTAL:-"$PWD/target/debug/reign-portal"}
