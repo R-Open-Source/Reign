@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
 
-//! Service metadata lives in SQLite. Child handles, leases and approvals live only
+//! Service metadata lives in PostgreSQL. Child handles, leases and approvals live only
 //! for one supervisor lifetime. A staged binary never becomes a route by itself.
 pub(crate) mod backup;
 pub mod catalog;
@@ -125,30 +125,26 @@ impl Manager {
         let root = cfg.data_dir();
         store::prepare(&root)?;
         let root = root.canonicalize()?;
-        let (records, bytes, has_backups) = db
-            .run(|conn| {
-                let mut stmt = conn.prepare("SELECT service_id,record FROM installed")?;
-                let rows = stmt
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                let catalog: Option<Vec<u8>> = conn
-                    .query_row("SELECT signed FROM service_catalog WHERE id=1", [], |r| {
-                        r.get(0)
-                    })
-                    .optional()?;
-                let has_backups =
-                    conn.query_row("SELECT EXISTS(SELECT 1 FROM service_backups)", [], |r| {
-                        r.get::<_, bool>(0)
-                    })?;
-                Ok((rows, catalog, has_backups))
-            })
-            .await
-            .map_err(crate::cli_error)?;
+        let records: Vec<(String, String)> =
+            sqlx::query_as("SELECT service_id,record FROM installed")
+                .fetch_all(&db.pool)
+                .await?;
+        let bytes: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT signed FROM service_catalog WHERE id=1")
+                .fetch_optional(&db.pool)
+                .await?;
+        let has_backups: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM service_backups)")
+            .fetch_one(&db.pool)
+            .await?;
         let catalog =
             bytes.and_then(|bytes| reign_package::Catalog::decode(&bytes, &cfg.publishers).ok());
         let mut slots = BTreeMap::new();
         for (id, json) in records {
             let record: Record = serde_json::from_str(&json).context("受管服务记录无效")?;
+            ensure!(
+                !record.installed || record.active.manifest.manifest_version == 3,
+                "旧服务必须先离线迁移并安装 v3 包"
+            );
             ensure!(
                 id == record.active.id()
                     && reign_package::valid_id(&id)
@@ -170,6 +166,11 @@ impl Manager {
             );
         }
         let required = has_backups
+            || slots.values().any(|slot| {
+                slot.record.as_ref().is_some_and(|r| {
+                    r.active.manifest.manifest_version == 3 && r.active.manifest.schema().is_some()
+                })
+            })
             || slots
                 .values()
                 .any(|slot| slot.record.as_ref().is_some_and(|r| !r.settings.is_empty()));
@@ -329,6 +330,9 @@ impl Manager {
             !app.registry().contains_key(d.id()),
             "ID 已被 Wasm 模块占用"
         );
+        if d.manifest.file_policy().files {
+            app.objects.require_bucket()?;
+        }
         for c in &d.clients {
             ensure!(
                 !app.cfg.clients.iter().any(|v| v.id == c.id),
@@ -362,7 +366,11 @@ impl Manager {
                     "不能退回旧接入规范"
                 );
                 ensure!(
-                    d.manifest.schema() >= previous.schema(),
+                    if previous.manifest_version < 3 {
+                        previous.schema().is_none() || d.manifest.schema().is_some()
+                    } else {
+                        d.manifest.schema() >= previous.schema()
+                    },
                     "禁止丢弃数据库或降低结构版本"
                 );
                 ensure!(
@@ -384,7 +392,7 @@ impl Manager {
         Ok(())
     }
 }
-use rusqlite::OptionalExtension;
+
 impl App {
     pub fn client(&self, id: &str) -> Option<Client> {
         self.cfg

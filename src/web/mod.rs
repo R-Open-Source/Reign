@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use rusqlite::{OptionalExtension, params};
+
 use serde::Deserialize;
 use std::net::SocketAddr;
 
@@ -120,45 +120,10 @@ async fn login(
         return Err(Error::forbidden());
     }
     let next = safe_next(&form.next).to_owned();
-    let username = form.username.trim().to_ascii_lowercase();
-    if !app.limits.allow(format!("login-ip:{}", peer.ip()), 120, 60)
-        || !app
-            .limits
-            .allow(format!("login-user:{}", digest(&username)), 10, 60)
-    {
-        return Err(Error::Page(
-            StatusCode::TOO_MANY_REQUESTS,
-            "尝试次数过多，请一分钟后再登录。",
-        ));
-    }
-    let row = app
-        .db
-        .run(move |db| {
-            Ok(db
-                .query_row(
-                    "SELECT id,password_hash FROM users WHERE username=?1 AND active",
-                    [&username],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            username.clone(),
-                        ))
-                    },
-                )
-                .optional()?)
-        })
-        .await?;
-    if !app
-        .verify(form.password, row.as_ref().map(|r| r.1.clone()))
+    let Some((id, password, actor)) = app
+        .authenticate_password(peer.ip(), &form.username, form.password)
         .await?
-    {
-        app.db
-            .write(|tx| {
-                crate::audit::record(tx, "anonymous", "reign", "account.login", "denied", "")?;
-                Ok(())
-            })
-            .await?;
+    else {
         let mut res = login_form(
             &app,
             &headers,
@@ -167,26 +132,32 @@ async fn login(
         );
         *res.status_mut() = StatusCode::UNAUTHORIZED;
         return Ok(res);
-    }
-    let (id, password, actor) = row.ok_or_else(Error::forbidden)?;
+    };
     let session = secret();
     let hash = digest(&session);
     let old = app.cookie(&headers, "session").map(digest);
-    app.db
-        .write(move |tx| {
-            tx.execute("DELETE FROM sessions WHERE hash=?1", [old])?;
-            let count = tx.execute(
-                "INSERT INTO sessions(hash,user_id,expires) SELECT ?1,id,unixepoch()+?2
-             FROM users WHERE id=?3 AND active AND password_hash=?4",
-                params![hash, SESSION_AGE, id, password],
-            )?;
-            if count != 1 {
-                return Err(Error::forbidden());
-            }
-            crate::audit::record(tx, &actor, "reign", "account.login", "success", "")?;
-            Ok(())
-        })
+    let mut tx = app.db.pool.begin().await?;
+    sqlx::query("DELETE FROM sessions WHERE hash=$1")
+        .bind(old)
+        .execute(&mut *tx)
         .await?;
+    let count = sqlx::query(
+        "INSERT INTO sessions(hash,user_id,expires)
+        SELECT $1,id,floor(extract(epoch FROM now()))::bigint+$2 FROM users
+        WHERE id=$3 AND active AND password_hash=$4 FOR SHARE",
+    )
+    .bind(hash)
+    .bind(i64::from(SESSION_AGE))
+    .bind(id)
+    .bind(password)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if count != 1 {
+        return Err(Error::forbidden());
+    }
+    crate::audit::record(&mut tx, &actor, "reign", "account.login", "success", "").await?;
+    tx.commit().await?;
     let mut res = Redirect::to(&next).into_response();
     app.set_cookie(&mut res, "session", &session, SESSION_AGE);
     app.set_cookie(&mut res, "login", "", 0);
@@ -204,21 +175,22 @@ async fn logout(
     Form(form): Form<Action>,
 ) -> Result<Response> {
     let session = app.require(&headers, &form.csrf, false).await?;
-    app.db
-        .write(move |tx| {
-            session.check(tx)?;
-            tx.execute("DELETE FROM sessions WHERE hash=?1", [session.hash])?;
-            crate::audit::record(
-                tx,
-                &session.user.username,
-                "reign",
-                "account.logout",
-                "success",
-                "",
-            )?;
-            Ok(())
-        })
+    let mut tx = app.db.pool.begin().await?;
+    session.check(&mut tx).await?;
+    sqlx::query("DELETE FROM sessions WHERE hash=$1")
+        .bind(&session.hash)
+        .execute(&mut *tx)
         .await?;
+    crate::audit::record(
+        &mut tx,
+        &session.user.username,
+        "reign",
+        "account.logout",
+        "success",
+        "",
+    )
+    .await?;
+    tx.commit().await?;
     let mut res = Redirect::to("/login").into_response();
     app.set_cookie(&mut res, "session", "", 0);
     Ok(res)
@@ -248,15 +220,9 @@ async fn password(
         ));
     }
     let id = session.user.id.clone();
-    let old = app
-        .db
-        .run(move |db| {
-            Ok(
-                db.query_row("SELECT password_hash FROM users WHERE id=?1", [id], |r| {
-                    r.get(0)
-                })?,
-            )
-        })
+    let old: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id=$1")
+        .bind(id)
+        .fetch_one(&app.db.pool)
         .await?;
     if !app.verify(form.current, Some(old)).await? {
         return Err(Error::bad("当前密码不正确。"));
@@ -267,24 +233,23 @@ async fn password(
     let hash = app
         .password_job(move || password_hash(&form.password))
         .await?;
-    app.db
-        .write(move |tx| {
-            session.check(tx)?;
-            tx.execute(
-                "UPDATE users SET password_hash=?1 WHERE id=?2",
-                params![hash, session.user.id],
-            )?;
-            crate::audit::record(
-                tx,
-                &session.user.username,
-                "reign",
-                "account.password",
-                "success",
-                "",
-            )?;
-            Ok(())
-        })
+    let mut tx = app.db.pool.begin().await?;
+    session.check(&mut tx).await?;
+    sqlx::query("UPDATE users SET password_hash=$1 WHERE id=$2")
+        .bind(hash)
+        .bind(&session.user.id)
+        .execute(&mut *tx)
         .await?;
+    crate::audit::record(
+        &mut tx,
+        &session.user.username,
+        "reign",
+        "account.password",
+        "success",
+        "",
+    )
+    .await?;
+    tx.commit().await?;
     let mut res = message("密码已更新", "所有设备已退出，请用新密码重新登录。").into_response();
     app.set_cookie(&mut res, "session", "", 0);
     Ok(res)
@@ -302,24 +267,18 @@ async fn home(State(app): State<Shared>, headers: HeaderMap) -> Result<Response>
         return Ok(Redirect::to("/login").into_response());
     };
     let id = session.user.id.clone();
-    let grants = app
-        .db
-        .run(move |db| {
-            let mut q = db.prepare(
-                "SELECT id,client_id,scope,created FROM grants WHERE user_id=?1 AND
-             expires>unixepoch() ORDER BY created DESC",
-            )?;
-            Ok(q.query_map([id], |r| {
-                Ok(Grant {
-                    id: r.get(0)?,
-                    client: r.get(1)?,
-                    scope: r.get(2)?,
-                    created: r.get(3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+    let rows:Vec<(String,String,String,i64)>=sqlx::query_as(
+        "SELECT id,client_id,scope,created FROM grants WHERE user_id=$1 AND expires>EXTRACT(EPOCH FROM now()) ORDER BY created DESC")
+        .bind(id).fetch_all(&app.db.pool).await?;
+    let grants: Vec<_> = rows
+        .into_iter()
+        .map(|(id, client, scope, created)| Grant {
+            id,
+            client,
+            scope,
+            created,
         })
-        .await?;
+        .collect();
     Ok(views::account(&app, &session, &grants).into_response())
 }
 
@@ -335,29 +294,26 @@ async fn revoke(
     Form(form): Form<Revoke>,
 ) -> Result<Redirect> {
     let session = app.require(&headers, &form.csrf, false).await?;
-    app.db
-        .write(move |tx| {
-            session.check(tx)?;
-            let target: Option<String> = tx
-                .query_row(
-                    "DELETE FROM grants WHERE id=?1 AND user_id=?2 RETURNING client_id",
-                    params![form.grant, session.user.id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(client) = target {
-                crate::audit::record(
-                    tx,
-                    &session.user.username,
-                    "reign",
-                    "grant.revoke",
-                    "success",
-                    &client,
-                )?;
-            }
-            Ok(())
-        })
+    let mut tx = app.db.pool.begin().await?;
+    session.check(&mut tx).await?;
+    let client: Option<String> =
+        sqlx::query_scalar("DELETE FROM grants WHERE id=$1 AND user_id=$2 RETURNING client_id")
+            .bind(form.grant)
+            .bind(&session.user.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some(client) = client {
+        crate::audit::record(
+            &mut tx,
+            &session.user.username,
+            "reign",
+            "grant.revoke",
+            "success",
+            &client,
+        )
         .await?;
+    }
+    tx.commit().await?;
     Ok(Redirect::to("/"))
 }
 
@@ -377,17 +333,15 @@ async fn users(
     if !session.user.admin {
         return Err(Error::forbidden());
     }
-    let list = app
-        .db
-        .run(move |db| {
-            let mut q = db.prepare(
-                "SELECT id,username,display_name,admin,active FROM users ORDER BY created
-             DESC,username",
-            )?;
-            Ok(q.query_map([], User::row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?)
-        })
-        .await?;
+    let rows = sqlx::query(
+        "SELECT id,username,display_name,admin,active FROM users ORDER BY created DESC,username",
+    )
+    .fetch_all(&app.db.pool)
+    .await?;
+    let list = rows
+        .iter()
+        .map(User::row)
+        .collect::<sqlx::Result<Vec<_>>>()?;
     Ok(views::users(&session, &list, notice.done.as_deref()).into_response())
 }
 
@@ -427,32 +381,36 @@ async fn create_user(
     let hash = app
         .password_job(move || password_hash(&form.password))
         .await?;
-    app.db
-        .write(move |tx| {
-            session.check(tx)?;
-            let inserted = tx.execute(
-                "INSERT INTO users(id,username,display_name,password_hash,admin)
-             VALUES(?1,?2,?3,?4,?5) ON CONFLICT(username) DO NOTHING",
-                params![secret(), username, display_name, hash, admin],
-            )?;
-            if inserted != 1 {
-                return Err(Error::bad("用户名已存在。"));
-            }
-            crate::audit::record(
-                tx,
-                &session.user.username,
-                "reign",
-                if admin {
-                    "admin.create"
-                } else {
-                    "member.create"
-                },
-                "success",
-                &username,
-            )?;
-            Ok(())
-        })
-        .await?;
+    let mut tx = app.db.pool.begin().await?;
+    session.check(&mut tx).await?;
+    let result = sqlx::query(
+        "INSERT INTO users(id,username,display_name,password_hash,admin)
+        VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+    )
+    .bind(secret())
+    .bind(&username)
+    .bind(display_name)
+    .bind(hash)
+    .bind(admin)
+    .execute(&mut *tx)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(Error::bad("用户名已存在。"));
+    }
+    crate::audit::record(
+        &mut tx,
+        &session.user.username,
+        "reign",
+        if admin {
+            "admin.create"
+        } else {
+            "member.create"
+        },
+        "success",
+        &username,
+    )
+    .await?;
+    tx.commit().await?;
     Ok(Redirect::to("/admin/users?done=created"))
 }
 
@@ -473,32 +431,29 @@ async fn access(
         return Err(Error::bad("管理员不能修改自己的角色或停用自己。"));
     }
     let sql = match form.action.as_str() {
-        "disable" => "UPDATE users SET active=0 WHERE id=?1 AND active",
-        "enable" => "UPDATE users SET active=1 WHERE id=?1 AND NOT active",
-        "promote" => "UPDATE users SET admin=1 WHERE id=?1 AND NOT admin",
-        "demote" => "UPDATE users SET admin=0 WHERE id=?1 AND admin",
+        "disable" => "UPDATE users SET active=false WHERE id=$1 AND active",
+        "enable" => "UPDATE users SET active=true WHERE id=$1 AND NOT active",
+        "promote" => "UPDATE users SET admin=true WHERE id=$1 AND NOT admin",
+        "demote" => "UPDATE users SET admin=false WHERE id=$1 AND admin",
         _ => return Err(Error::bad("无效操作。")),
     };
-    app.db
-        .write(move |tx| {
-            session.check(tx)?;
-            let target: String = tx
-                .query_row(&format!("{sql} RETURNING username"), [form.user_id], |r| {
-                    r.get(0)
-                })
-                .optional()?
-                .ok_or_else(|| Error::bad("用户不存在或状态已变化，请刷新页面。"))?;
-            crate::audit::record(
-                tx,
-                &session.user.username,
-                "reign",
-                &format!("user.{}", form.action),
-                "success",
-                &target,
-            )?;
-            Ok(())
-        })
-        .await?;
+    let mut tx = app.db.pool.begin().await?;
+    session.check(&mut tx).await?;
+    let target: String = sqlx::query_scalar(&format!("{sql} RETURNING username"))
+        .bind(&form.user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::bad("用户不存在或状态已变化，请刷新页面。"))?;
+    crate::audit::record(
+        &mut tx,
+        &session.user.username,
+        "reign",
+        &format!("user.{}", form.action),
+        "success",
+        &target,
+    )
+    .await?;
+    tx.commit().await?;
     Ok(Redirect::to("/admin/users?done=updated"))
 }
 

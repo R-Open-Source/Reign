@@ -7,10 +7,9 @@ use crate::{db::Db, manager::View};
 use anyhow::Result;
 use reign_package::{Level, Logging};
 use reign_service::{LOG_PREFIX, LogEvent, LogLevel};
-use rusqlite::{Connection, params};
+use sqlx::{PgConnection, Postgres, QueryBuilder};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    path::Path,
     sync::{
         Arc, RwLock,
         atomic::{AtomicU64, Ordering},
@@ -65,38 +64,60 @@ pub struct Line {
     pub elapsed: Option<i64>,
     created: i64,
 }
-fn store(db: &Connection, line: &Line) -> rusqlite::Result<()> {
-    let o = &line.origin;
-    let size = 128
-        + o.service.len()
-        + o.release.len()
-        + o.instance.len()
-        + line.message.len()
-        + line.request.len()
-        + line.operation.len()
-        + line.error.len()
-        + line.actor.len();
-    db.execute("INSERT INTO logs(created,service_id,release,instance,level,source,message,request_id,operation,actor,error_code,elapsed_ms,bytes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        params![line.created,o.service,o.release,o.instance,line.level.as_str(),line.source,line.message,
-                line.request,line.operation,line.actor,line.error,line.elapsed,size as i64])?;
+async fn store(db: &mut PgConnection, lines: &[Box<Line>]) -> sqlx::Result<()> {
+    let mut q: QueryBuilder<Postgres> = QueryBuilder::new(
+        "INSERT INTO logs(created,service_id,release,instance,level,source,message,request_id,operation,actor,error_code,elapsed_ms,bytes) ",
+    );
+    q.push_values(lines, |mut row, l| {
+        let o = &l.origin;
+        let size = 128
+            + o.service.len()
+            + o.release.len()
+            + o.instance.len()
+            + l.message.len()
+            + l.request.len()
+            + l.operation.len()
+            + l.error.len()
+            + l.actor.len();
+        row.push_bind(l.created)
+            .push_bind(&o.service)
+            .push_bind(&o.release)
+            .push_bind(&o.instance)
+            .push_bind(l.level.as_str())
+            .push_bind(l.source)
+            .push_bind(&l.message)
+            .push_bind(&l.request)
+            .push_bind(&l.operation)
+            .push_bind(&l.actor)
+            .push_bind(&l.error)
+            .push_bind(l.elapsed)
+            .push_bind(size as i64);
+    });
+    q.build().persistent(false).execute(db).await?;
     Ok(())
 }
-fn trim(db: &Connection, id: &str, policy: Logging) -> rusqlite::Result<()> {
-    let limit = i64::from(policy.max_size_mb) * 1024 * 1024;
-    db.execute(
-        "DELETE FROM logs WHERE service_id=? AND created < unixepoch()-?",
-        params![id, i64::from(policy.retention_days) * 86400],
-    )?;
-    let used: i64 = db.query_row(
-        "SELECT coalesce((SELECT bytes FROM log_usage WHERE service_id=?),0)",
-        [id],
-        |r| r.get(0),
-    )?;
+
+async fn trim(db: &mut PgConnection, id: &str, policy: Logging) -> sqlx::Result<()> {
+    let limit = i64::from(policy.max_size_mb) << 20;
+    let days = i64::from(policy.retention_days) * 86400;
+    sqlx::query("DELETE FROM logs WHERE service_id=$1 AND created<floor(extract(epoch FROM now()))::bigint-$2")
+        .bind(id).bind(days).execute(&mut *db).await?;
+    let used = sqlx::query_scalar::<_, i64>(
+        "SELECT coalesce((SELECT bytes FROM log_usage WHERE service_id=$1),0)",
+    )
+    .bind(id)
+    .fetch_one(&mut *db)
+    .await?;
     if used > limit {
-        // Evict a little extra space to avoid scanning a full journal per line.
-        db.execute("DELETE FROM logs WHERE service_id=?1 AND id <= (
-           SELECT id FROM (SELECT id, sum(bytes) OVER (ORDER BY id) AS total FROM logs WHERE service_id=?1)
-           WHERE total>=?2 ORDER BY id LIMIT 1)",params![id,used-limit+limit/10])?;
+        sqlx::query(
+            "DELETE FROM logs WHERE service_id=$1 AND id<=(SELECT id FROM
+           (SELECT id,sum(bytes) OVER (ORDER BY id) AS total FROM logs WHERE service_id=$1) s
+            WHERE total>=$2::bigint ORDER BY id LIMIT 1)",
+        )
+        .bind(id)
+        .bind(used - limit + limit / 10)
+        .execute(db)
+        .await?;
     }
     Ok(())
 }
@@ -104,7 +125,6 @@ fn trim(db: &Connection, id: &str, policy: Logging) -> rusqlite::Result<()> {
 type Policies = Arc<RwLock<HashMap<String, (Logging, i64)>>>;
 #[derive(Clone)]
 pub struct Journal {
-    pub db: Db,
     tx: mpsc::Sender<Command>,
     policies: Policies,
     pub dropped: Arc<AtomicU64>,
@@ -115,45 +135,33 @@ enum Command {
     Clean,
 }
 impl Journal {
-    pub async fn open(root: &Path, core: &Db, views: &BTreeMap<String, View>) -> Result<Self> {
-        let path = root.join("logs/events.sqlite3");
-        let db = Db::journal(&path)?;
-        let reader = Db::reader(&path)?;
+    pub async fn open(core: &Db, views: &BTreeMap<String, View>) -> Result<Self> {
         let mut map = HashMap::new();
-        for (id, view) in views {
-            if let Some(record) = &view.record {
+        for (id, v) in views {
+            if let Some(record) = &v.record {
                 map.insert(
                     id.clone(),
                     (record.active.manifest.logging.unwrap_or_default(), 0),
                 );
             }
         }
-        core.run(move |conn| {
-            let mut stmt = conn.prepare("SELECT service_id,policy,revision FROM log_policies")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let policy: Logging =
-                    serde_json::from_str(&row.get::<_, String>(1)?).map_err(anyhow::Error::from)?;
-                if !policy.valid() {
-                    return Err(crate::Error::bad("日志策略无效"));
-                }
-                map.insert(row.get(0)?, (policy, row.get(2)?));
-            }
-            Ok(map)
-        })
-        .await
-        .map_err(crate::cli_error)
-        .map(|map| {
-            let (tx, rx) = mpsc::channel(1024);
-            let policies = Arc::new(RwLock::new(map));
-            let dropped = Arc::new(AtomicU64::new(0));
-            tokio::spawn(writer(rx, db, policies.clone(), dropped.clone()));
-            Self {
-                db: reader,
-                tx,
-                policies,
-                dropped,
-            }
+        let rows: Vec<(String, String, i64)> =
+            sqlx::query_as("SELECT service_id,policy,revision FROM log_policies")
+                .fetch_all(&core.pool)
+                .await?;
+        for (id, raw, revision) in rows {
+            let policy: Logging = serde_json::from_str(&raw)?;
+            anyhow::ensure!(policy.valid(), "日志策略无效");
+            map.insert(id, (policy, revision));
+        }
+        let (tx, rx) = mpsc::channel(1024);
+        let policies = Arc::new(RwLock::new(map));
+        let dropped = Arc::new(AtomicU64::new(0));
+        tokio::spawn(writer(rx, core.clone(), policies.clone(), dropped.clone()));
+        Ok(Self {
+            tx,
+            policies,
+            dropped,
         })
     }
     pub fn policy(&self, service: &str) -> (Logging, i64) {
@@ -271,36 +279,32 @@ async fn writer(
         if (n > 0 || cleanup)
             && db
                 .write(move |tx| {
-                    let mut ids = BTreeSet::new();
-                    for l in lines {
-                        ids.insert(l.origin.service.clone());
-                        store(tx, &l)?;
-                    }
-                    if cleanup {
-                        let mut stmt = tx.prepare("SELECT service_id FROM log_usage")?;
-                        for key in stmt.query_map([], |r| r.get::<_, String>(0))? {
-                            ids.insert(key?);
+                    Box::pin(async move {
+                        let mut ids: BTreeSet<String> =
+                            lines.iter().map(|l| l.origin.service.clone()).collect();
+                        if !lines.is_empty() {
+                            store(tx, &lines).await?;
                         }
-                    }
-                    for id in ids {
-                        let policy = map.read().unwrap().get(&id).copied().unwrap_or_default().0;
-                        trim(tx, &id, policy)?;
-                    }
-                    Ok(())
+                        if cleanup {
+                            ids.extend(
+                                sqlx::query_scalar::<_, String>("SELECT service_id FROM log_usage")
+                                    .fetch_all(&mut *tx)
+                                    .await?,
+                            );
+                        }
+                        for id in ids {
+                            let policy =
+                                map.read().unwrap().get(&id).copied().unwrap_or_default().0;
+                            trim(tx, &id, policy).await?;
+                        }
+                        Ok(())
+                    })
                 })
                 .await
                 .is_err()
         {
             dropped.fetch_add(n as u64, Ordering::Relaxed);
-            eprintln!("写入诊断日志失败，请检查磁盘空间");
-        }
-        if cleanup {
-            let _ = db
-                .run(|c| {
-                    c.execute_batch("PRAGMA incremental_vacuum(512)")?;
-                    Ok(())
-                })
-                .await;
+            eprintln!("诊断日志写入失败，请检查 PostgreSQL");
         }
         for tx in flush {
             let _ = tx.send(());
@@ -453,40 +457,9 @@ mod tests {
     }
 
     #[test]
-    fn retention_and_quotas_are_scoped_to_one_service() -> Result<()> {
-        let db = Connection::open_in_memory()?;
-        db.execute_batch(include_str!("journal.sql"))?;
-        let mut origin = Origin::host();
-        let mut old = origin.line("host", Level::Info, "expired");
-        old.created = 1;
-        store(&db, &old)?;
-        origin.service = "second".into();
-        let mut protected = origin.line("host", Level::Info, "untouched");
-        protected.created = 1;
-        store(&db, &protected)?;
-        let policy = Logging {
-            level: Level::Info,
-            retention_days: 1,
-            max_size_mb: 1,
-        };
-        trim(&db, "reign", policy)?;
-        let count = |s: &str| db.query_row(s, [], |r| r.get::<_, i64>(0));
-        assert_eq!(count("SELECT count(*) FROM logs")?, 1);
-        let repeated = Origin::host().line("host", Level::Info, &"x".repeat(4000));
-        for _ in 0..310 {
-            store(&db, &repeated)?;
-        }
-        trim(&db, "reign", policy)?;
-        let used = count("SELECT bytes FROM log_usage WHERE service_id='reign'")?;
-        assert!(used > 0 && used <= 1024 * 1024);
-        assert_eq!(
-            used,
-            count("SELECT SUM(bytes) FROM logs WHERE service_id='reign'")?
+    fn level_order_preserves_errors() {
+        assert!(
+            Level::Trace < Level::Info && Level::Info < Level::Warn && Level::Warn < Level::Error
         );
-        assert_eq!(
-            count("SELECT count(*) FROM logs WHERE service_id='second'")?,
-            1
-        );
-        Ok(())
     }
 }

@@ -1,10 +1,12 @@
 # 客户端登录协议
 
+自有客户端使用 [Route 原生登录](native-login.md)，输入 `route://主机:端口` 即可启动配对，登录和后续令牌操作无需浏览器。下文说明保留的浏览器和设备码通道。
+
 Reign 提供 OAuth 2.0 授权服务器，支持公开客户端、浏览器回调和设备码。登录后使用不透明访问令牌连接 Route，读取身份及业务数据。没有启用 OpenID Connect、ID Token 或第三方账号联登。
 
-## 私有网络里的登录地址
+## 浏览器 OAuth 的本机入口
 
-应用和系统浏览器使用本机入口，默认 `http://localhost:8780`。先按[部署说明](deployment.md)准备 `reign-portal` 和独立设备配置。浏览器只与本机回环地址交互。入口将预先声明的账号、OAuth 和管理操作映射到认证后的 Route 调用，私有服务端不需要公开 Web 端口。应用只获得用户授权令牌，不能获得设备入口密钥。
+选择浏览器或设备码时，应用和系统浏览器使用本机入口，默认 `http://localhost:8780`。先按[部署说明](deployment.md)准备 `reign-portal` 和独立设备配置。浏览器只与本机回环地址交互。入口将预先声明的账号、OAuth 和管理操作映射到认证后的 Route 调用，私有服务端不需要公开 Web 端口。应用只获得用户授权令牌，不能获得设备入口密钥。
 
 ## 注册应用
 
@@ -33,7 +35,7 @@ scopes = ["profile", "offline_access", "preferences:read", "preferences:write"]
 
 ## 桌面端、命令行
 
-客户端通常先尝试浏览器授权。下面的代码运行在 Tokio 异步环境中，依赖本仓库的 `reign-client` 和 `open`。
+显式选择浏览器授权的客户端通过 `ReignClient` 发起请求。下面的代码运行在 Tokio 异步环境中，依赖本仓库的 `reign-client` 和 `open`。
 
 ```rust
 use reign_client::ReignClient;
@@ -72,7 +74,7 @@ curl --fail http://localhost:8780/oauth/device/code \
 
 成功响应包含 `access_token`、`token_type=Bearer`、`expires_in`、`scope`。申请了 `offline_access` 时还有 `refresh_token`。用户身份以 issuer 和 sub 的组合区分，不能用可变的显示名称作为用户主键。
 
-应用从同一 issuer 的 `/.well-known/oauth-authorization-server` 读取 `route_major`、`route_endpoint`、`route_server_name` 和 `route_ca_der`。信任根为无填充 Base64URL 编码的 DER 证书。本机入口还会返回 `route_dial_address` 和 `route_tcp_only`，用于选择真实私网地址或本机专线端口。地址覆盖只允许在 localhost 入口使用，并保持证书校验。应用与 Reign 直接建立 Route/1，凭据类型为 `reign-access`，证明为访问令牌的原始字节。不要把刷新令牌发给网关。
+浏览器 OAuth 客户端从同一 issuer 的 `/.well-known/oauth-authorization-server` 读取 `route_major`、`route_endpoint`、`route_server_name` 和 `route_ca_der`。信任根为无填充 Base64URL 编码的 DER 证书。本机入口还会返回 `route_dial_address` 和 `route_tcp_only`，用于选择真实私网地址或本机专线端口。地址覆盖只允许在 localhost 入口使用，并保持证书校验。应用与 Reign 直接建立 Route/1，凭据类型为 `reign-access`，证明为访问令牌的原始字节。不要把刷新令牌用于 `reign-access` 或业务调用。原生客户端只在独立登录连接使用刷新和撤销操作。
 
 | Route 操作 | 请求 | 作用 |
 | --- | --- | --- |

@@ -181,16 +181,23 @@ async fn home(
         let old = views.get(candidate.info.id());
         return Ok(review(&admin, &candidate.info, old, &ticket).into_response());
     }
-    let events = app.db.run(|db| {
-        let mut st = db.prepare(
-            "SELECT actor,service_id,action,result,datetime(created,'unixepoch'),package_digest,elapsed_ms
-             FROM service_events ORDER BY id DESC LIMIT 15"
-        )?;
-        Ok(st.query_map([], |r| Ok(Event {
-            actor: r.get(0)?, id: r.get(1)?, action: r.get(2)?, result: r.get(3)?,
-            at: r.get(4)?, digest: r.get(5)?, elapsed_ms: r.get(6)?,
-        }))?.collect::<rusqlite::Result<Vec<_>>>()?)
-    }).await?;
+    let rows=sqlx::query("SELECT actor,service_id,action,result,to_char(to_timestamp(created) AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS'),package_digest,elapsed_ms
+         FROM service_events ORDER BY id DESC LIMIT 15").fetch_all(&app.db.pool).await?;
+    let events = rows
+        .iter()
+        .map(|r| {
+            use sqlx::Row;
+            Ok(Event {
+                actor: r.try_get(0)?,
+                id: r.try_get(1)?,
+                action: r.try_get(2)?,
+                result: r.try_get(3)?,
+                at: r.try_get(4)?,
+                digest: r.try_get(5)?,
+                elapsed_ms: r.try_get(6)?,
+            })
+        })
+        .collect::<sqlx::Result<Vec<_>>>()?;
     let catalog = app.managed.catalog.read().unwrap().clone();
     let mut releases = BTreeMap::<String, Entry>::new();
     if let Some(list) = catalog.filter(catalog::current) {
@@ -235,11 +242,11 @@ fn review(s: &Session, d: &Description, old: Option<&View>, ticket: &str) -> Htm
                     small{"最低 Reign 版本 "(m.min_reign)" · 数据格式 "(m.data_version)}
                 }}
                 h3{"服务资源"}
-                @if m.manifest_version==2{
+                @if m.manifest_version==3{
                     @let policy=m.file_policy();
                     @let logs=m.logging.unwrap_or_default();
-                    p{"SQLite " @if let Some(v)=m.schema(){"结构版本 " (v)}@else{"未启用"}
-                       " · 文件存储 " @if policy.files{
+                    p{"PostgreSQL " @if let Some(v)=m.schema(){"结构版本 " (v)}@else{"未启用"}
+                       " · S3 文件存储 " @if policy.files{
                            @if let Some(mb)=policy.max_size_mb{(mb)" MiB"}@else{"不限额"}
                        }@else{"未启用"}
                        " · 缓存 " @if policy.cache{(policy.cache_max_mb.unwrap_or(256))" MiB"}@else{"未启用"} }
@@ -256,6 +263,7 @@ fn review(s: &Session, d: &Description, old: Option<&View>, ticket: &str) -> Htm
                 @for c in &d.clients{
                     h3{(c.name)" · "code{(c.id)}}
                     p{(c.scopes.join(" "))}
+                    @if c.native_login{p{"支持内置 Route 登录"}}
                     @if c.device_flow{p{"支持设备码登录"}}
                     @for uri in &c.redirect_uris{p{"回调地址 "code{(uri)}}}
                 }

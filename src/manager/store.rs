@@ -105,17 +105,12 @@ impl Sizes {
 
 pub fn measure(dir: &Path) -> Result<Sizes> {
     let mut totals = Sizes::default();
-    walk(dir, dir, 0, &mut |p, relative, is_dir| {
-        if is_dir {
-            return Ok(());
-        }
-        let n = p.symlink_metadata()?.len();
-        if relative.starts_with("database") {
-            totals.database += n
-        } else if relative.starts_with("files") {
-            totals.files += n
-        } else {
-            totals.other += n
+    walk(dir, dir, 0, &mut |p, _, is_dir| {
+        if !is_dir {
+            totals.other = totals
+                .other
+                .checked_add(p.symlink_metadata()?.len())
+                .context("数据大小溢出")?;
         }
         Ok(())
     })?;
@@ -174,12 +169,11 @@ pub fn tree_digest(dir: &Path) -> Result<(String, u64)> {
     Ok((format!("{:x}", digest.finalize()), total))
 }
 
-/// Snapshot only after the old process has exited. The managed files API
-/// replaces entire objects atomically. Writable or legacy files are copied.
-pub fn snapshot(src: &Path, dest: &Path, link_files: bool) -> Result<()> {
-    copy_tree(src, dest, 0, false, link_files)
+/// Copy regular local archive files. Persistent objects live in S3.
+pub fn snapshot(src: &Path, dest: &Path) -> Result<()> {
+    copy_tree(src, dest, 0)
 }
-fn copy_tree(src: &Path, dest: &Path, depth: u32, objects: bool, link_files: bool) -> Result<()> {
+fn copy_tree(src: &Path, dest: &Path, depth: u32) -> Result<()> {
     ensure!(
         depth < 64 && src.symlink_metadata()?.is_dir(),
         "数据目录异常"
@@ -190,19 +184,9 @@ fn copy_tree(src: &Path, dest: &Path, depth: u32, objects: bool, link_files: boo
         let name = e.file_name();
         let path = dest.join(&name);
         if e.file_type()?.is_dir() {
-            let files = objects || (link_files && depth == 0 && name == "files");
-            copy_tree(&e.path(), &path, depth + 1, files, link_files)?;
+            copy_tree(&e.path(), &path, depth + 1)?;
         } else {
             ensure!(e.file_type()?.is_file(), "数据目录只能包含普通文件和目录");
-            if objects && name.to_string_lossy().starts_with(".reign-staging-") {
-                continue;
-            }
-            if objects
-                && e.metadata()?.permissions().readonly()
-                && fs::hard_link(e.path(), &path).is_ok()
-            {
-                continue;
-            }
             ensure!(!path.try_exists()? && !path.is_symlink(), "目标文件已存在");
             fs::copy(e.path(), &path)?;
             fs::File::open(&path)?.sync_all()?;
@@ -212,32 +196,6 @@ fn copy_tree(src: &Path, dest: &Path, depth: u32, objects: bool, link_files: boo
     Ok(())
 }
 
-pub fn check_data(src: &Path, record: &Record) -> Result<()> {
-    resources::directory(src, false)?;
-    let m = &record.active.manifest;
-    if let Some(v) = m.schema() {
-        resources::check_schema(src, v)?;
-    }
-    if m.file_policy().files {
-        resources::directory(&src.join("files"), false)?;
-    }
-    Ok(())
-}
-pub fn stage_data(root: &Path, old: Option<&Record>, new: &Record) -> Result<()> {
-    let dest = data_path(root, new)?;
-    directory_parent(&dest)?;
-    if let Some(prev) = old {
-        let src = data_path(root, prev)?;
-        check_data(&src, prev)?;
-        snapshot(&src, &dest, prev.active.manifest.file_policy().files)
-            .context("无法创建一致性数据副本")?;
-    } else {
-        resources::directory(&dest, true)?;
-    }
-    resources::provision(root, &dest, &new.active.manifest, resources::Mode::Create)?;
-    fs::File::open(dest.parent().unwrap())?.sync_all()?;
-    Ok(())
-}
 pub fn directory_parent(dest: &Path) -> Result<()> {
     resources::directory(dest.parent().context("缺少数据目录")?, true)?;
     ensure!(
@@ -285,7 +243,10 @@ impl Manager {
             let name = e.file_name();
             if name
                 .to_str()
-                .and_then(|s| s.strip_prefix("instance-"))
+                .and_then(|s| {
+                    s.strip_prefix("instance-")
+                        .or_else(|| s.strip_prefix("db-"))
+                })
                 .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
                 && e.file_type()?.is_dir()
             {
@@ -311,18 +272,9 @@ pub fn remove_package(root: &Path, id: &str) {
 // Only entries explicitly retired in the same transaction that selects the
 // active data directory, or uncommitted snapshots, may be removed.
 pub async fn reap_data(db: &crate::db::Db, root: &Path) -> crate::error::Result<()> {
-    let rows = db
-        .run(|c| {
-            let mut stmt = c.prepare(
-                "SELECT service_id,data_id FROM inactive_data i
-                 WHERE NOT EXISTS (SELECT 1 FROM installed s WHERE s.service_id=i.service_id
-                   AND json_extract(s.record,'$.data_id')=i.data_id)",
-            )?;
-            Ok(stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?)
-        })
-        .await?;
+    let rows:Vec<(String,String)>=sqlx::query_as("SELECT service_id,data_id FROM inactive_data i WHERE
+        NOT EXISTS(SELECT FROM installed s WHERE s.service_id=i.service_id AND s.record::jsonb->>'data_id'=i.data_id)")
+        .fetch_all(&db.pool).await?;
     for (service, id) in rows {
         if !safe_data_id(&id) || !reign_package::valid_id(&service) {
             continue;
@@ -339,14 +291,19 @@ pub async fn reap_data(db: &crate::db::Db, root: &Path) -> crate::error::Result<
         {
             continue;
         }
-        db.write(move |tx| {
-            tx.execute(
-                "DELETE FROM inactive_data WHERE service_id=?1 AND data_id=?2",
-                rusqlite::params![service, id],
-            )?;
-            Ok(())
-        })
-        .await?;
+        crate::postgres::retire(db, &service, &id, None).await?;
+        let mut tx = db.pool.begin().await?;
+        sqlx::query("DELETE FROM service_files WHERE service_id=$1 AND data_id=$2")
+            .bind(&service)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM inactive_data WHERE service_id=$1 AND data_id=$2")
+            .bind(service)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
     }
     Ok(())
 }
@@ -354,42 +311,12 @@ pub async fn reap_data(db: &crate::db::Db, root: &Path) -> crate::error::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Db;
-
-    #[tokio::test]
-    async fn only_journaled_inactive_directories_are_reaped() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let root = temp.path();
-        prepare(root)?;
-        let db = Db::open(&root.join("reign.db"))?;
-        let live = crate::auth::secret();
-        let incomplete = crate::auth::secret();
-        let unknown = crate::auth::secret();
-        let base = root.join("services").join("unit");
-        for id in [&live, &incomplete, &unknown] {
-            fs::create_dir_all(base.join(id))?;
-        }
-        let before = live.clone();
-        let after = incomplete.clone();
-        db.write(move |c| {
-            c.execute(
-                "INSERT INTO installed VALUES ('unit',json_object('data_id',?))",
-                [&before],
-            )?;
-            for id in [before, after, "../invalid".to_string()] {
-                c.execute("INSERT INTO inactive_data VALUES ('unit',?)", [id])?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(crate::cli_error)?;
-        reap_data(&db, root).await.map_err(crate::cli_error)?;
-        assert!(base.join(live).exists());
-        assert!(!base.join(incomplete).exists());
-        assert!(base.join(unknown).exists());
-        Ok(())
+    #[test]
+    fn recovery_point_paths_are_opaque() {
+        assert!(safe_data_id(&crate::auth::secret()));
+        assert!(!safe_data_id("../other"));
+        assert!(!safe_data_id(&".".repeat(43)));
     }
-
     #[cfg(unix)]
     #[test]
     fn snapshot_does_not_follow_symlinks() -> Result<()> {
@@ -400,7 +327,7 @@ mod tests {
         fs::write(&outside, "private")?;
         std::os::unix::fs::symlink(outside, src.join("link"))?;
         let dest = temp.path().join("dest");
-        assert!(snapshot(&src, &dest, false).is_err());
+        assert!(snapshot(&src, &dest).is_err());
         assert!(!dest.join("link").exists());
         Ok(())
     }

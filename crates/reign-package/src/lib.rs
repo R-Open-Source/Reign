@@ -58,6 +58,9 @@ pub struct Client {
     pub redirect_uris: Vec<String>,
     #[serde(default)]
     pub device_flow: bool,
+    /// Only for trusted first-party apps with an embedded Reign UI.
+    #[serde(default)]
+    pub native_login: bool,
     pub scopes: Vec<String>,
 }
 
@@ -185,11 +188,8 @@ impl Manifest {
             "服务或应用 ID 无效"
         );
         ensure!(
-            matches!(m.manifest_version, 1 | 2)
-                && m.route_major == 1
-                && m.api_major > 0
-                && m.kind == "service",
-            "不兼容的清单、服务类型或协议版本"
+            m.manifest_version == 3 && m.route_major == 1 && m.api_major > 0 && m.kind == "service",
+            "请改造为清单 v3、Route/1 和受管 PostgreSQL 服务"
         );
         ensure!(
             valid_name(&m.name) && m.isolation == "personal" && m.data_version > 0,
@@ -499,7 +499,7 @@ impl Client {
             "客户端 ID 或名称非法"
         );
         ensure!(
-            self.device_flow || !self.redirect_uris.is_empty(),
+            self.native_login || self.device_flow || !self.redirect_uris.is_empty(),
             "未配置登录方式"
         );
         ensure!(

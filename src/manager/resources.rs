@@ -6,9 +6,9 @@ use super::{Record, store};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use reign_package::{Kind, Manifest};
-use reign_service::{DatabaseInfo, FileStore, Resources};
+use reign_service::{Cache, DatabaseInfo, Resources};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use rusqlite::{Connection, OpenFlags};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -57,7 +57,7 @@ impl Key {
     fn aad(service: &str, name: &str) -> Aad<Vec<u8>> {
         Aad::from(format!("reign-settings-v1\0{service}\0{name}").into_bytes())
     }
-    fn seal(&self, service: &str, name: &str, text: &str) -> Result<String> {
+    pub(crate) fn seal(&self, service: &str, name: &str, text: &str) -> Result<String> {
         let nonce = rand::random::<[u8; 12]>();
         let mut buf = Zeroizing::new(text.as_bytes().to_vec());
         self.0
@@ -69,7 +69,7 @@ impl Key {
             .map_err(|_| anyhow::anyhow!("配置加密失败"))?;
         Ok(B64.encode([nonce.as_slice(), buf.as_slice()].concat()))
     }
-    fn open(&self, service: &str, name: &str, sealed: &str) -> Result<String> {
+    pub(crate) fn open(&self, service: &str, name: &str, sealed: &str) -> Result<String> {
         let mut raw = Zeroizing::new(B64.decode(sealed)?);
         ensure!(raw.len() >= 28, "配置损坏");
         let (nonce, body) = raw.split_at_mut(12);
@@ -167,110 +167,44 @@ pub fn cache(root: &Path, id: &str) -> Result<PathBuf> {
     Ok(root.join("cache").join(id))
 }
 
-fn sql_path(path: &Path, create: bool) -> Result<PathBuf> {
-    let dir = path.join("database");
-    directory(&dir, create)?;
-    let p = dir.join("service.sqlite3");
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let file = dir.join(format!("service.sqlite3{suffix}"));
-        if file.try_exists()? || file.is_symlink() {
-            ensure!(file.symlink_metadata()?.is_file(), "非法数据库文件");
-        } else if suffix.is_empty() {
-            ensure!(create, "缺少已初始化的组件数据库")
-        }
-    }
-    Ok(p)
-}
-fn sqlite(path: &Path, create: bool) -> Result<Connection> {
-    let p = sql_path(path, create)?;
-    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    if create {
-        flags |= OpenFlags::SQLITE_OPEN_CREATE
-    }
-    let db = Connection::open_with_flags(p, flags)?;
-    db.busy_timeout(std::time::Duration::from_secs(4))?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")?;
-    Ok(db)
-}
-
-pub fn check_schema(path: &Path, expected: u32) -> Result<()> {
-    validate_sqlite(&sqlite(path, false)?, expected)
-}
-/// Use only for a closed and checkpointed copy. No journal or shm files can
-/// be created while verifying an archive mounted read-only.
-pub fn check_archived_schema(path: &Path, expected: u32) -> Result<()> {
-    let p = sql_path(path, false)?;
-    ensure!(
-        !p.with_file_name("service.sqlite3-wal").try_exists()?,
-        "备份数据库仍有未合并的日志"
-    );
-    let mut uri = url::Url::from_file_path(p).map_err(|_| anyhow::anyhow!("归档路径无效"))?;
-    uri.set_query(Some("immutable=1"));
-    let db = Connection::open_with_flags(
-        uri.as_str(),
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    db.execute_batch("PRAGMA trusted_schema=OFF;")?;
-    validate_sqlite(&db, expected)
-}
-fn validate_sqlite(db: &Connection, expected: u32) -> Result<()> {
-    let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?;
-    ensure!(version == expected, "组件数据库结构版本与清单不符");
-    ensure!(
-        db.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))? == "ok",
-        "组件数据库完整性检查失败"
-    );
-    Ok(())
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub enum Mode {
-    // Only the host may initialize a database, in a new generation.
-    Create,
-    // A candidate can upgrade an existing staged copy before registration.
     Upgrade(Option<reign_service::PreviousData>),
     Existing,
 }
-pub fn provision(root: &Path, path: &Path, manifest: &Manifest, mode: Mode) -> Result<Resources> {
-    let create = mode == Mode::Create;
+pub async fn provision(app: &crate::Shared, record: &Record, mode: Mode) -> Result<Resources> {
+    let m = &record.active.manifest;
+    ensure!(m.manifest_version == 3, "旧组件需要先改造为 v3");
+    let policy = m.file_policy();
+    if policy.files {
+        app.objects.check_quota(record).await?;
+    }
     let mut spec = Resources::default();
-    spec.data_version = manifest.data_version;
+    spec.data_version = m.data_version;
     if let Mode::Upgrade(previous) = mode {
         spec.previous = previous;
     }
-    if let Some(version) = manifest.schema() {
-        let db = sqlite(path, create)?;
-        let schema = db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?;
-        ensure!(
-            schema <= version && (mode != Mode::Existing || schema == version),
-            "拒绝打开不兼容数据库"
-        );
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+    if let Some(version) = m.schema() {
+        let url = crate::postgres::database_url(&app.db, &app.managed.key, record).await?;
+        if matches!(mode, Mode::Existing) {
+            crate::postgres::verify(&url, version).await?;
+        }
         spec.database = Some(DatabaseInfo {
-            path: sql_path(path, false)?,
+            url: url.to_string(),
             schema_version: version,
         });
     }
-    let policy = manifest.file_policy();
-    if policy.files {
-        let dir = path.join("files");
-        directory(&dir, create)?;
-        let store = FileStore::new(dir, policy.max_size_mb.map(|n| n * 1024 * 1024));
-        if let Some(limit) = store.quota_bytes() {
-            ensure!(store.used_bytes()? <= limit, "已有文件超过新版本限额")
-        }
-        spec.files = Some(store);
-    }
+    spec.files = policy.files;
     if policy.cache {
-        let dir = cache(root, &manifest.service_id)?;
+        let dir = cache(&app.managed.root, record.active.id())?;
         directory(&dir, true)?;
-        spec.cache = Some(FileStore::new(
+        spec.cache = Some(Cache::new(
             dir,
             Some(policy.cache_max_mb.unwrap_or(256) * 1024 * 1024),
         ));
     }
-    spec.audit_enabled = manifest.audit.as_ref().is_some_and(|a| a.enabled);
+    spec.audit_enabled = m.audit.as_ref().is_some_and(|a| a.enabled);
+    spec.config = app.managed.key.resolve(m, &record.settings)?;
     Ok(spec)
 }
 

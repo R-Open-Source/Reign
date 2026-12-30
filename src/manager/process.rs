@@ -26,7 +26,8 @@ pub struct Live {
     pub active: AtomicUsize,
     pub origin: Origin,
     pub requests: std::sync::Mutex<std::collections::HashMap<String, (String, String)>>,
-    _work: Option<tempfile::TempDir>,
+    files: Option<crate::objects::Binding>,
+    _work: tempfile::TempDir,
 }
 
 impl Live {
@@ -36,6 +37,9 @@ impl Live {
 
     pub async fn stop(&self) -> Result<()> {
         self.connection.close();
+        if let Some(binding) = &self.files {
+            binding.close().await;
+        }
         let mut child = self.child.lock().await;
         if timeout(Duration::from_secs(3), child.wait()).await.is_err() {
             child.kill().await?;
@@ -54,34 +58,28 @@ impl Live {
         ensure!(data_dir.is_dir(), "持久化服务数据目录缺失，拒绝自动重建");
         let manifest = &record.active.manifest;
         let mut redactions = Zeroizing::new(Vec::<String>::new());
-        let mut work = None;
-        let mut working = data_dir.clone();
-        let resources = if manifest.manifest_version == 2 {
-            let (base, path, m) = (app.managed.root.clone(), data_dir.clone(), manifest.clone());
-            let mut res =
-                tokio::task::spawn_blocking(move || resources::provision(&base, &path, &m, mode))
-                    .await??;
-            res.config = app.managed.key.resolve(manifest, &record.settings)?;
-            for (k, field) in &manifest.config {
-                if field.kind == reign_package::Kind::Secret
-                    && let Some(value) = res.config.get(k).and_then(|v| v.as_str())
-                {
-                    redactions.push(value.to_owned());
-                }
+        let res = resources::provision(app, record, mode).await?;
+        for (k, field) in &manifest.config {
+            if field.kind == reign_package::Kind::Secret
+                && let Some(value) = res.config.get(k).and_then(|v| v.as_str())
+            {
+                redactions.push(value.to_owned());
             }
-            // New services have an ephemeral working directory. Only SDK resources
-            // and the migration source under data_dir are durable.
-            let base = app.managed.root.join("work");
-            resources::directory(&base, false)?;
-            let scratch = tempfile::Builder::new()
-                .prefix("instance-")
-                .tempdir_in(base)?;
-            working = scratch.path().to_owned();
-            work = Some(scratch);
-            Some(res)
-        } else {
-            None
-        };
+        }
+        let db_url = res.database.as_ref().map(|v| Zeroizing::new(v.url.clone()));
+        if let Some(url) = &db_url {
+            redactions.push(url.to_string());
+            if let Some(p) = url::Url::parse(url)?.password() {
+                redactions.push(p.to_owned());
+            }
+        }
+        let base = app.managed.root.join("work");
+        resources::directory(&base, false)?;
+        let work = tempfile::Builder::new()
+            .prefix("instance-")
+            .tempdir_in(base)?;
+        let working = work.path().to_owned();
+        let files = crate::objects::Binding::new(record);
         let reg = Registration {
             service_id: record.active.id().into(),
             instance_id: secret(),
@@ -94,10 +92,10 @@ impl Live {
             release: reg.release.clone(),
             instance: reg.instance_id.clone(),
         };
-        let mut approval = app
-            .gateway
-            .approve(reg, record.generation, data_dir.clone())?;
-        approval.bootstrap.resources = resources;
+        let mut approval =
+            app.gateway
+                .approve(reg, record.generation, data_dir.clone(), files.clone())?;
+        approval.bootstrap.resources = Some(res);
         let bytes = Zeroizing::new(serde_json::to_vec(&approval.bootstrap)?);
         ensure!(bytes.len() <= 65536, "服务启动配置超限");
         redactions.push(approval.bootstrap.client_key.clone());
@@ -131,11 +129,7 @@ impl Live {
         );
         let mut writer = child.stdin.take().context("缺少引导通道")?;
         let result = timeout(
-            Duration::from_secs(if manifest.manifest_version == 2 {
-                120
-            } else {
-                20
-            }),
+            Duration::from_secs(app.cfg.service_startup_seconds),
             async {
                 writer.write_all(&bytes).await?;
                 writer.shutdown().await?;
@@ -153,25 +147,29 @@ impl Live {
         let (connection, epoch) = match result {
             Ok(pair) => pair,
             Err(e) => {
+                if let Some(binding) = &files {
+                    binding.close().await;
+                }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 return Err(e);
             }
         };
-        if let Some(expected) = manifest.schema() {
-            let check =
-                tokio::task::spawn_blocking(move || resources::check_schema(&data_dir, expected))
-                    .await?;
-            if let Err(e) = check {
-                connection.close();
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(e);
+        if let (Some(expected), Some(url)) = (manifest.schema(), db_url)
+            && let Err(e) = crate::postgres::verify(&url, expected).await
+        {
+            connection.close();
+            if let Some(binding) = &files {
+                binding.close().await;
             }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(e);
         }
         Ok(Arc::new(Self {
             origin,
             requests: Default::default(),
+            files,
             _work: work,
             connection,
             epoch,

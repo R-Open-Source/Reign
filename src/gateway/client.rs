@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
 
-use super::{portal, proxy, registration::now_ms};
+use super::{native, portal, proxy, registration::now_ms};
 use crate::{
     Shared,
     auth::{Identity, digest, secret},
@@ -22,6 +22,7 @@ pub struct ClientHost {
     app: Shared,
     identity: Arc<Mutex<Option<Identity>>>,
     portal: Mutex<Option<String>>,
+    native: std::sync::atomic::AtomicBool,
     close: route::CancellationToken,
 }
 impl ClientHost {
@@ -30,10 +31,15 @@ impl ClientHost {
             app,
             identity: Arc::default(),
             portal: Mutex::default(),
+            native: Default::default(),
             close: route::CancellationToken::new(),
         }
     }
     pub async fn watch(&self) {
+        if self.native.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_secs(native::TTL)).await;
+            return;
+        }
         let grant = self
             .identity
             .lock()
@@ -76,7 +82,7 @@ fn json_call(o: &Open) -> bool {
 impl Host for ClientHost {
     async fn authenticate(
         &self,
-        _: &Peer,
+        peer: &Peer,
         role: Role,
         credentials: &Credentials,
         previous: Option<&Principal>,
@@ -85,6 +91,12 @@ impl Host for ClientHost {
             return Err(Code::Unauthenticated);
         }
         let raw = std::str::from_utf8(&credentials.proof).map_err(|_| Code::Unauthenticated)?;
+        if credentials.scheme == native::SCHEME && previous.is_none() {
+            let login = native::authenticate(&self.app, peer.address.ip())?;
+            self.native
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Ok(login);
+        }
         if credentials.scheme == reign_portal::SCHEME && previous.is_none() {
             let hash = digest(raw);
             let principal = portal::authenticate(&self.app, hash.clone()).await?;
@@ -132,6 +144,9 @@ impl Host for ClientHost {
     async fn authorize(&self, s: &SessionInfo, o: &Open) -> Result<Admission> {
         if s.role != Role::Client || o.context.is_some() {
             return Err(Code::Forbidden);
+        }
+        if native::access(s).is_some() {
+            return native::authorize(o);
         }
         if let Some(access) = portal::access(s) {
             return portal::admit(&self.app, access, o).await;
@@ -183,6 +198,9 @@ impl Host for ClientHost {
     }
 
     async fn dispatch(&self, call: Call, stream: &mut Stream) -> Result<()> {
+        if let Some(login) = native::access(&call.session) {
+            return native::dispatch(&self.app, login, &call.open.operation, stream).await;
+        }
         if let Some(access) = portal::access(&call.session) {
             return portal::dispatch(&self.app, access, &call, stream).await;
         }

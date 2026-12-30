@@ -341,6 +341,7 @@ pub fn modules(app: &App, session: &Session, reloaded: bool) -> Html {
                 @for client in &app.cfg.clients{
                     div.row{div.grow{
                         strong{(client.name)} small{(client.id)}
+                        @if client.native_login{p{"内置 Route 登录"}}
                         @if !client.redirect_uris.is_empty(){p{"浏览器授权 · PKCE"}}
                         @if client.device_flow{p{"支持设备码登录"}}
                         code{(client.scopes.join(" "))}

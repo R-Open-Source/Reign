@@ -13,7 +13,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::{OptionalExtension, params};
+
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -71,16 +71,8 @@ pub(super) async fn start(
     let hash = digest(&ticket);
     let sid = session.hash.clone();
     let saved = serde_json::to_string(&req).context("保存授权申请失败")?;
-    app.db
-        .write(move |tx| {
-            tx.execute(
-                "INSERT INTO pending(hash,session_hash,request,expires)
-             VALUES(?1,?2,?3,unixepoch()+600)",
-                params![hash, sid, saved],
-            )?;
-            Ok(())
-        })
-        .await?;
+    sqlx::query("INSERT INTO pending(hash,session_hash,request,expires) VALUES($1,$2,$3,floor(extract(epoch FROM now()))::bigint+600)")
+        .bind(hash).bind(sid).bind(saved).execute(&app.db.pool).await?;
     Ok(web::consent(&app, &session, &client, &scope, &ticket, None).into_response())
 }
 
@@ -109,51 +101,43 @@ pub(super) async fn decide(
     let Form(form) = form.map_err(|_| INVALID)?;
     let allow = form.approved()?;
     let session = app.require(&headers, &form.csrf, false).await?;
-    let service = app.clone();
-    app.db
-        .write(move |tx| {
-            session.check(tx)?;
-            let raw: String = tx
-                .query_row(
-                    "DELETE FROM pending WHERE hash=?1 AND session_hash=?2 AND
-             expires>unixepoch() RETURNING request",
-                    params![digest(&form.ticket), session.hash],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .ok_or(Error::bad("授权申请已失效，请回到客户端重新登录。"))?;
-            let req: Authorization = serde_json::from_str(&raw).context("无效的授权记录")?;
-            let client = service.oauth_client(&req.client_id)?;
-            if !client.permits_redirect(&req.redirect_uri) {
-                return Err(INVALID);
-            }
-            crate::audit::record(
-                tx,
-                &session.user.username,
-                "reign",
-                "oauth.authorize",
-                if allow { "success" } else { "denied" },
-                &client.id,
-            )?;
-            if !allow {
-                return req.callback("error", "access_denied");
-            }
-            let scope = service.validate_scope(&client, req.scope.as_deref())?;
-            let code = secret();
-            tx.execute(
-                "INSERT INTO
-             codes(hash,user_id,client_id,redirect_uri,challenge,scope,expires)
-             VALUES(?1,?2,?3,?4,?5,?6,unixepoch()+60)",
-                params![
-                    digest(&code),
-                    session.user.id,
-                    req.client_id,
-                    req.redirect_uri,
-                    req.code_challenge,
-                    scope
-                ],
-            )?;
-            req.callback("code", &code)
-        })
-        .await
+    let mut tx = app.db.pool.begin().await?;
+    session.check(&mut tx).await?;
+    let raw:String=sqlx::query_scalar("DELETE FROM pending WHERE hash=$1 AND session_hash=$2 AND expires>EXTRACT(EPOCH FROM now()) RETURNING request")
+        .bind(digest(&form.ticket)).bind(&session.hash).fetch_optional(&mut *tx).await?.ok_or(Error::bad("授权申请已失效，请回到客户端重新登录。"))?;
+    let req: Authorization = serde_json::from_str(&raw).context("无效的授权记录")?;
+    let client = app.oauth_client(&req.client_id)?;
+    if !client.permits_redirect(&req.redirect_uri) {
+        return Err(INVALID);
+    }
+    crate::audit::record(
+        &mut tx,
+        &session.user.username,
+        "reign",
+        "oauth.authorize",
+        if allow { "success" } else { "denied" },
+        &client.id,
+    )
+    .await?;
+    let res = if !allow {
+        req.callback("error", "access_denied")?
+    } else {
+        let scope = app.validate_scope(&client, req.scope.as_deref())?;
+        let code = secret();
+        sqlx::query(
+            "INSERT INTO codes(hash,user_id,client_id,redirect_uri,challenge,scope,expires)
+            VALUES($1,$2,$3,$4,$5,$6,floor(extract(epoch FROM now()))::bigint+60)",
+        )
+        .bind(digest(&code))
+        .bind(&session.user.id)
+        .bind(&req.client_id)
+        .bind(&req.redirect_uri)
+        .bind(&req.code_challenge)
+        .bind(scope)
+        .execute(&mut *tx)
+        .await?;
+        req.callback("code", &code)?
+    };
+    tx.commit().await?;
+    Ok(res)
 }

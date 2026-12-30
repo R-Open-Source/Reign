@@ -2,20 +2,22 @@
 
 R Open Source 的统一账号与服务端框架。部署一个 Reign 容器，在「服务中心」安装、更新和停用各软件的服务端。每个软件仍在自己的仓库发版。安装新版本无需改 Compose、增加业务端口或重启 Reign。
 
-当前为预发布版 [0.4.0-pre.1](https://github.com/R-Open-Source/Reign/releases/tag/v0.4.0-pre.1)，使用 Rust、SQLite 和 Route/1。提供 Linux amd64 和 arm64 镜像构建。原生服务以受管进程运行，小型模块还可使用 Wasm。
+当前为预发布版 [0.5.0-pre.1](https://github.com/R-Open-Source/Reign/releases/tag/v0.5.0-pre.1)，使用 Rust、PostgreSQL、S3 和 Route/1。提供 Linux amd64 和 arm64 镜像构建。原生服务以受管进程运行，小型模块还可使用 Wasm。
 
 ## 私有部署
 
-默认只发布 Route 的 `8788/tcp` 和 `8788/udp`。登录页和管理页由设备上的 `reign-portal` 提供本机浏览器入口，无需公网域名、HTTPS 反向代理或远程 Web 端口。登录、授权和管理请求通过受限的 Route 操作抵达 Reign。应用获得令牌后，自己连接 Route 调用服务。
+Reign 只发布 Route 的 `8788/tcp` 和 `8788/udp`。自有客户端在应用里输入 `route://主机:8788`，核对指纹，直接登录和授权。管理设备通过 `reign-portal` 访问本机网页。无需公网域名、远程 Web 端口或 HTTPS 反向代理。
 
 ```text
-管理员设备                                           私有服务器
-浏览器 ── 仅本机 localhost:8780 ── reign-portal ── Route ──┐
-桌面应用 / CLI ──────────────── 认证后的 Route ──────────┤ Reign
-                                                         ├─ 账号、OAuth、服务中心
-                                                         ├─ Wasm 模块
-                                                         └─ 回环 Route 双向 TLS ── 受管服务
+桌面端、移动端、CLI ────────── Route ──┐
+本机浏览器 ── reign-portal ── Route ──┤ Reign
+                                      ├─ PostgreSQL 账号库、日志和审计
+                                      ├─ S3 公共存储（私有桶，透明压缩）
+                                      ├─ Wasm 模块
+                                      └─ 本机双向认证 Route ── 受管服务与独立 PostgreSQL 业务库
 ```
+
+**这是一次不兼容升级。** 既有 SQLite 实例请先阅读[离线迁移流程](docs/recovery.md#从-sqlite-离线迁移)。不要用旧卷执行 `init`，v1/v2 服务需按[统一接入规范 v3](docs/integration.md)改造并重新签名。
 
 ### 1. 准备镜像和客户端
 
@@ -28,15 +30,15 @@ cd Reign
 # 在 Docker 主机构建当前架构
 docker compose -f compose.yaml -f compose.build.yaml build
 
-# 在使用浏览器的设备构建本机工具
+# 在使用客户端或管理入口的设备构建本机工具
 cargo build --release --locked -p reign-portal -p reign-client -p reign-package --bins
 ```
 
-使用[预发布下载](https://github.com/R-Open-Source/Reign/releases/tag/v0.4.0-pre.1)中的离线包时，解压后进入包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录，执行 `docker load -i ../reign-0.4.0-pre.1-linux-amd64.tar`，ARM64 主机换用 `arm64`。本机可使用与设备匹配的预编译工具。下文的 `./target/release/` 路径换成工具包的 `./bin/` 即可。
+使用[预发布下载](https://github.com/R-Open-Source/Reign/releases/tag/v0.5.0-pre.1)中的离线包时，解压后进入包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录，执行 `docker load -i ../reign-0.5.0-pre.1-linux-amd64.tar`，ARM64 主机换用 `arm64`。本机可使用与设备匹配的预编译工具。下文的 `./target/release/` 路径换成工具包的 `./bin/` 即可。
 
 ### 2. 启动一个实例
 
-以下命令适合 Docker 和浏览器在同一台机器的场景。分开部署时先按[部署说明](docs/deployment.md)指定局域网地址和首次信任的服务包发布公钥。没有配置发布公钥也可以先使用账号和登录功能。
+按[部署说明](docs/deployment.md)准备专用 PostgreSQL 账号库，并为使用文件的服务设置 S3 私有桶。部署者只需在主服务配置一次。示例的 Route 地址仅供本机访问，跨设备连接时调整 `REIGN_ROUTE_HOST`。安装受管软件需要先配置信任的发布公钥。
 
 ```sh
 docker compose run --rm --no-deps --pull never reign init admin
@@ -46,7 +48,19 @@ docker compose exec reign /reign health
 
 初始化只执行一次，按提示输入至少 12 个字符的密码。没有默认密码，也没有公开注册入口。
 
-### 3. 为设备签发私有入口
+### 3. 直接登录
+
+```sh
+# 在服务端通过可信管理通道获取地址和指纹
+docker compose exec -T reign /reign route-info --address 127.0.0.1:8788
+
+# 在客户端输入管理员提供的指纹、确认权限、输入账号与密码
+./target/release/reign-client --server route://127.0.0.1:8788 --verify
+```
+
+`--verify` 还会刷新令牌、续期连接并撤销本次授权。SDK 示范见[内置 Route 登录](docs/native-login.md)。不需要启动下一节的管理入口。
+
+### 4. 为管理设备签发私有入口
 
 ```sh
 umask 077
@@ -62,19 +76,19 @@ docker compose exec -T reign /reign portal-create workstation \
 | 我的账号 | 查看和撤销应用授权、输入设备码、修改密码 |
 | 用户管理 | 创建账号、调整角色、停用和恢复用户 |
 | 服务中心 | 检查签名目录、导入签名包、批准权限、更新、回滚、停用和卸载 |
-| 数据与配置 | 查看 SQLite、文件和缓存占用，编辑类型化配置，创建和恢复服务备份 |
+| 数据与配置 | 查看 PostgreSQL、S3 压缩前后用量和缓存占用，编辑类型化配置，创建和恢复服务备份 |
 | 日志中心 | 按服务、时间、级别和请求 ID 查日志，下载诊断包，调整保留策略 |
 | 审计记录 | 核对账号、授权和服务操作，按请求关联业务审计并导出 |
 | Wasm 模块 | 查看模块和客户端，重新加载本地模块 |
 
-服务恢复点保存在原卷中。升级前请按[备份与恢复手册](docs/recovery.md)创建卷外备份。整卷恢复只写空卷，会撤销旧登录和入口。
+自动恢复点依赖状态卷和 S3 中仍被引用的对象。升级前请按[备份与恢复手册](docs/recovery.md)创建卷外备份。整卷恢复只写空库和空卷，会撤销旧登录和入口。
 
-### 4. 验证客户端登录
+### 5. 可选的 OAuth 兼容入口
 
 保持本机入口运行，在另一个终端选择浏览器回调或设备码流程。
 
 ```sh
-./target/release/reign-client --verify
+./target/release/reign-client --issuer http://localhost:8780 --verify
 ./target/release/reign-client --device --verify
 ```
 
@@ -82,7 +96,7 @@ docker compose exec -T reign /reign portal-create workstation \
 
 ## 如何接入一个软件
 
-新项目先看[统一接入规范 v2](docs/integration.md)。各产品在自己的仓库中维护业务程序和迁移，声明需要的 SQLite、文件、缓存、配置、日志与业务审计。可先运行 `reign-pack check --dir server` 校验清单，无需签名密钥。
+新项目先看[统一接入规范 v3](docs/integration.md)。各产品在自己的仓库中维护业务程序和迁移，声明需要的 PostgreSQL、S3 文件、缓存、配置、日志与业务审计。可先运行 `reign-pack check --dir server` 校验清单，无需签名密钥。
 
 - [原生服务接入与发布](docs/services.md)介绍服务清单、自动登记 OAuth 客户端、签名包、升级和失败恢复。[relay-lab](examples/relay-lab) 是测试用服务，覆盖存储、双向流和不解析内容的二进制转发。
 - [客户端授权与 Route 调用](docs/oauth.md)介绍浏览器回调、设备码、权限、令牌轮换和长连接续期。

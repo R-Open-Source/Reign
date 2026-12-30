@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Context, ensure};
 use axum::http::StatusCode;
 use reign_module::{Request, Response as GuestResponse};
-use rusqlite::{OptionalExtension, params};
+
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -214,20 +214,18 @@ impl App {
         if registry.keys().any(|id| self.managed.reserved(id)) {
             return Err(Error::bad("模块 ID 与受管服务冲突。"));
         }
-        self.db
-            .write(move |db| {
-                session.check(db)?;
-                crate::audit::record(
-                    db,
-                    &session.user.username,
-                    "reign",
-                    "modules.reload",
-                    "success",
-                    "",
-                )?;
-                Ok(())
-            })
-            .await?;
+        let mut tx = self.db.pool.begin().await?;
+        session.check(&mut tx).await?;
+        crate::audit::record(
+            &mut tx,
+            &session.user.username,
+            "reign",
+            "modules.reload",
+            "success",
+            "",
+        )
+        .await?;
+        tx.commit().await?;
         *self.modules.write().unwrap() = Arc::new(registry);
         Ok(())
     }
@@ -263,25 +261,19 @@ pub async fn invoke(
         .map_err(|_| Error::Api(StatusCode::SERVICE_UNAVAILABLE, "module_busy"))?;
     let sub = identity.sub.clone();
     let key = id.clone();
-    let (version, data) = app
-        .db
-        .run(move |db| {
-            let record = db
-                .query_row(
-                    "SELECT version,data FROM module_data WHERE module_id=?1 AND user_id=?2",
-                    params![key, sub],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-                )
-                .optional()?;
-            match record {
-                None => Ok((0, Value::Null)),
-                Some((version, data)) => Ok((
-                    version,
-                    serde_json::from_str(&data).context("模块数据损坏")?,
-                )),
-            }
-        })
-        .await?;
+    let record: Option<(i64, String)> =
+        sqlx::query_as("SELECT version,data FROM module_data WHERE module_id=$1 AND user_id=$2")
+            .bind(key)
+            .bind(sub)
+            .fetch_optional(&app.db.pool)
+            .await?;
+    let (version, data) = match record {
+        None => (0, Value::Null),
+        Some((version, data)) => (
+            version,
+            serde_json::from_str(&data).context("模块数据损坏")?,
+        ),
+    };
     let req = Request {
         sub: identity.sub.clone(),
         client_id: identity.client_id,
@@ -305,37 +297,29 @@ pub async fn invoke(
                 "document_too_large",
             ));
         }
-        app.db
-            .write(move |db| {
-                // No database lock is held while the guest executes.
-                let active: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM grants WHERE access_hash=?1
-                 AND access_expires>unixepoch() AND expires>unixepoch())",
-                    [&identity.hash],
-                    |r| r.get(0),
-                )?;
-                if !active {
-                    return Err(Error::unauthorized());
-                }
-                let updated = if version == 0 {
-                    db.execute(
-                        "INSERT OR IGNORE INTO module_data(module_id,user_id,data)
-                     VALUES(?1,?2,?3)",
-                        params![id, identity.sub, text],
-                    )?
-                } else {
-                    db.execute(
-                        "UPDATE module_data SET data=?3,version=version+1
-                     WHERE module_id=?1 AND user_id=?2 AND version=?4",
-                        params![id, identity.sub, text, version],
-                    )?
-                };
-                if updated != 1 {
-                    return Err(Error::Api(StatusCode::CONFLICT, "concurrent_update"));
-                }
-                Ok(())
-            })
-            .await?;
+        // No database lock is held while the guest executes.
+        let mut tx = app.db.pool.begin().await?;
+        let active = sqlx::query(
+            "SELECT 1 FROM grants WHERE access_hash=$1 AND access_expires>EXTRACT(EPOCH FROM now())
+             AND expires>EXTRACT(EPOCH FROM now()) FOR SHARE",
+        )
+        .bind(&identity.hash)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if active.is_none() {
+            return Err(Error::unauthorized());
+        }
+        let updated = if version == 0 {
+            sqlx::query("INSERT INTO module_data(module_id,user_id,data) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+                .bind(id).bind(&identity.sub).bind(text).execute(&mut *tx).await?
+        } else {
+            sqlx::query("UPDATE module_data SET data=$3,version=version+1 WHERE module_id=$1 AND user_id=$2 AND version=$4")
+                .bind(id).bind(&identity.sub).bind(text).bind(version).execute(&mut *tx).await?
+        };
+        if updated.rows_affected() != 1 {
+            return Err(Error::Api(StatusCode::CONFLICT, "concurrent_update"));
+        }
+        tx.commit().await?;
     }
     Ok(res)
 }

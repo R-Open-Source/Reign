@@ -14,15 +14,16 @@ use axum::{
     response::Response,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use sqlx::{PgConnection, Row, postgres::PgRow};
 use std::{
     collections::HashMap,
     sync::Mutex,
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 pub fn secret() -> String {
     URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
@@ -71,6 +72,7 @@ impl App {
     }
 
     pub async fn verify(&self, password: String, hash: Option<String>) -> Result<bool> {
+        let password = Zeroizing::new(password);
         let found = hash.is_some();
         let hash = hash.unwrap_or_else(|| self.dummy_hash.clone());
         self.password_job(move || {
@@ -115,20 +117,60 @@ impl App {
         };
         let hash = digest(token);
         let csrf = csrf(token);
-        self.db
-            .run(move |conn| {
-                let user = conn
-                    .query_row(
-                        "SELECT u.id,u.username,u.display_name,u.admin,u.active FROM users u JOIN
-             sessions s ON s.user_id=u.id WHERE s.hash=?1 AND s.expires>unixepoch()
-             AND u.active",
-                        [&hash],
-                        User::row,
-                    )
-                    .optional()?;
-                Ok(user.map(|user| Session { user, hash, csrf }))
-            })
-            .await
+        let row = sqlx::query("SELECT u.id,u.username,u.display_name,u.admin,u.active FROM users u JOIN
+             sessions s ON s.user_id=u.id WHERE s.hash=$1 AND s.expires>EXTRACT(EPOCH FROM now()) AND u.active")
+             .bind(&hash).fetch_optional(&self.db.pool).await?;
+        Ok(row
+            .as_ref()
+            .map(User::row)
+            .transpose()?
+            .map(|user| Session { user, hash, csrf }))
+    }
+
+    /// Password verification and login limits are shared by the trusted
+    /// native module and the browser account portal. Never log the input.
+    pub async fn authenticate_password(
+        &self,
+        peer: std::net::IpAddr,
+        name: &str,
+        password: String,
+    ) -> Result<Option<(String, String, String)>> {
+        let username = name.trim().to_ascii_lowercase();
+        let password = Zeroizing::new(password);
+        if !self.limits.allow(format!("login-ip:{peer}"), 120, 60)
+            || !self
+                .limits
+                .allow(format!("login-user:{}", digest(&username)), 10, 60)
+        {
+            return Err(Error::Page(
+                StatusCode::TOO_MANY_REQUESTS,
+                "尝试次数过多，请一分钟后再登录。",
+            ));
+        }
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT id,password_hash,username FROM users WHERE lower(username)=$1 AND active",
+        )
+        .bind(&username)
+        .fetch_optional(&self.db.pool)
+        .await?;
+        if password.len() <= 256
+            && self
+                .verify(password.to_string(), row.as_ref().map(|r| r.1.clone()))
+                .await?
+        {
+            return Ok(row);
+        }
+        let mut conn = self.db.pool.acquire().await?;
+        crate::audit::record(
+            &mut conn,
+            "anonymous",
+            "reign",
+            "account.login",
+            "denied",
+            "",
+        )
+        .await?;
+        Ok(None)
     }
 
     pub async fn require(
@@ -145,18 +187,22 @@ impl App {
     }
 
     pub async fn identity(&self, hash: String) -> Result<Identity> {
-        let mut user=self.db.run(move|conn|{
-            conn.query_row(
-                "SELECT u.id,u.username,u.display_name,g.client_id,g.scope,g.id,g.access_expires
-                 FROM grants g JOIN users u ON u.id=g.user_id WHERE g.access_hash=?1
-                 AND g.access_expires>unixepoch() AND g.expires>unixepoch() AND u.active",
-                [&hash],|r|Ok(Identity{
-                    sub:r.get(0)?,username:r.get(1)?,display_name:r.get(2)?,
-                    client_id:r.get(3)?,scope:r.get(4)?,grant:r.get(5)?,expires:r.get(6)?,hash:hash.clone(),
-                    issuer:String::new(),
-                })
-            ).optional()?.ok_or_else(Error::unauthorized)
-        }).await?;
+        let row = sqlx::query(
+            "SELECT u.id,u.username,u.display_name,g.client_id,g.scope,g.id,g.access_expires
+             FROM grants g JOIN users u ON u.id=g.user_id WHERE g.access_hash=$1
+             AND g.access_expires>EXTRACT(EPOCH FROM now()) AND g.expires>EXTRACT(EPOCH FROM now()) AND u.active")
+             .bind(&hash).fetch_optional(&self.db.pool).await?.ok_or_else(Error::unauthorized)?;
+        let mut user = Identity {
+            sub: row.try_get(0)?,
+            username: row.try_get(1)?,
+            display_name: row.try_get(2)?,
+            client_id: row.try_get(3)?,
+            scope: row.try_get(4)?,
+            grant: row.try_get(5)?,
+            expires: row.try_get(6)?,
+            hash,
+            issuer: String::new(),
+        };
         let client = self
             .client(&user.client_id)
             .ok_or_else(Error::unauthorized)?;
@@ -172,16 +218,13 @@ impl App {
     }
 
     pub async fn grant_exists(&self, grant: String) -> bool {
-        self.db
-            .run(move |db| {
-                Ok(db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM grants WHERE id=?1 AND expires>unixepoch())",
-                    [grant],
-                    |r| r.get(0),
-                )?)
-            })
-            .await
-            .unwrap_or(false)
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM grants WHERE id=$1 AND expires>EXTRACT(EPOCH FROM now()))",
+        )
+        .bind(grant)
+        .fetch_one(&self.db.pool)
+        .await
+        .unwrap_or(false)
     }
 }
 
@@ -199,13 +242,13 @@ pub struct User {
 }
 
 impl User {
-    pub fn row(r: &Row) -> rusqlite::Result<Self> {
+    pub fn row(r: &PgRow) -> sqlx::Result<Self> {
         Ok(Self {
-            id: r.get(0)?,
-            username: r.get(1)?,
-            display_name: r.get(2)?,
-            admin: r.get(3)?,
-            active: r.get(4)?,
+            id: r.try_get(0)?,
+            username: r.try_get(1)?,
+            display_name: r.try_get(2)?,
+            admin: r.try_get(3)?,
+            active: r.try_get(4)?,
         })
     }
 }
@@ -219,13 +262,18 @@ pub struct Session {
 
 impl Session {
     /// Recheck in the committing transaction, including after password work.
-    pub fn check(&self, db: &Connection) -> Result<()> {
-        let exists: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON s.user_id=u.id
-             WHERE s.hash=?1 AND s.user_id=?2 AND s.expires>unixepoch() AND u.active AND u.admin=?3)",
-            params![self.hash, self.user.id, self.user.admin],
-            |r| r.get(0),
-        )?;
+    pub async fn check(&self, db: &mut PgConnection) -> Result<()> {
+        let exists = sqlx::query(
+            "SELECT 1 FROM sessions s JOIN users u ON s.user_id=u.id
+             WHERE s.hash=$1 AND s.user_id=$2 AND s.expires>EXTRACT(EPOCH FROM now())
+             AND u.active AND u.admin=$3 FOR SHARE OF u,s",
+        )
+        .bind(&self.hash)
+        .bind(&self.user.id)
+        .bind(self.user.admin)
+        .fetch_optional(db)
+        .await?
+        .is_some();
         if !exists {
             return Err(Error::forbidden());
         }

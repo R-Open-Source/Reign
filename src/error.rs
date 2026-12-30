@@ -26,9 +26,15 @@ impl Error {
     }
 }
 
-impl From<rusqlite::Error> for Error {
-    fn from(err: rusqlite::Error) -> Self {
-        Self::Internal(err.into())
+impl From<sqlx::Error> for Error {
+    fn from(err: sqlx::Error) -> Self {
+        // Database errors may include SQL parameters, constraint values or credentials.
+        let code = err
+            .as_database_error()
+            .and_then(|d| d.code())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "connection".into());
+        Self::Internal(anyhow::anyhow!("PostgreSQL 请求失败 ({code})"))
     }
 }
 

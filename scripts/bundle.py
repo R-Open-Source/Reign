@@ -29,7 +29,19 @@ def bundle(args, version, folder):
     for name in ("LICENSE", "ROUTE-EXCEPTION"):
         copy(ROOT / name, folder / name)
     # Keep the operational recovery steps accessible during a network outage.
-    copy(ROOT / "docs/recovery.md", folder / "RECOVERY.md")
+    for doc in ("recovery", "deployment", "native-login"):
+        text = (ROOT / f"docs/{doc}.md").read_text(encoding="utf-8")
+        for page in ("recovery", "deployment", "native-login"):
+            text = text.replace(f"]({page}.md", f"]({page.upper()}.md")
+        version_url = f"https://github.com/R-Open-Source/Reign/blob/v{version}/"
+        text = text.replace("](../", "](" + version_url)
+        text = re.sub(r"\]\(([a-z][-a-z]+\.md)", r"](" + version_url + r"docs/\1", text)
+        (folder / f"{doc.upper()}.md").write_text(text, encoding="utf-8")
+    copy(
+        ROOT / "scripts/migrate-sqlite.py",
+        folder / "bin/migrate-sqlite.py",
+        executable=True,
+    )
     for name in ("UPSTREAM", "BINARY-LICENSE", "THIRD-PARTY-NOTICES"):
         copy(SDK / name, folder / "route-sdk" / name)
     (folder / "SOURCE").write_text(
@@ -37,7 +49,7 @@ def bundle(args, version, folder):
         f"https://github.com/R-Open-Source/Reign/tree/v{version}\n"
         f"https://github.com/R-Open-Source/Reign/blob/v{version}/docs/deployment.md\n"
         f"https://github.com/R-Open-Source/Reign/blob/v{version}/docs/integration.md\n"
-        "Offline backup and restore instructions are in RECOVERY.md.\n"
+        "See DEPLOYMENT.md, NATIVE-LOGIN.md and RECOVERY.md for offline instructions.\n"
         "See LICENSE and ROUTE-EXCEPTION. The runtime license is in route-sdk/.\n",
         encoding="utf-8",
     )
@@ -71,6 +83,7 @@ def bundle(args, version, folder):
             check=True,
         )
         copy(image, folder / image.name)
+        copy(ROOT / "docker/rootfs/POSTGRES-NOTICES", folder / "POSTGRES-NOTICES")
         for name in ("compose.yaml", "reign.toml", "plugins/.gitkeep"):
             copy(ROOT / name, folder / "deploy" / name)
         copy(args.dist / "preferences.wasm", folder / "preferences.wasm")

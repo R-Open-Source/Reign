@@ -12,12 +12,28 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def configure(env, browser_port):
-    with socket.socket() as account, socket.socket() as route:
+    with socket.socket() as account:
         account.bind(("127.0.0.1", 0))
-        route.bind(("127.0.0.1", 0))
         http_port = account.getsockname()[1]
-        route_port = route.getsockname()[1]
-        assert browser_port not in {http_port, route_port}
+        assert http_port != browser_port
+        # Route binds UDP and TCP to the same port. A free TCP port alone
+        # may already be in use by a local QUIC client or another test.
+        for _ in range(60):
+            with (
+                socket.socket() as route,
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp,
+            ):
+                route.bind(("127.0.0.1", 0))
+                route_port = route.getsockname()[1]
+                if route_port == browser_port:
+                    continue
+                try:
+                    udp.bind(route.getsockname())
+                except OSError:
+                    continue
+                break
+        else:
+            raise RuntimeError("No available TCP/UDP pair")
         env.update(
             REIGN_BIND=f"127.0.0.1:{http_port}",
             REIGN_ROUTE_BIND=f"127.0.0.1:{route_port}",

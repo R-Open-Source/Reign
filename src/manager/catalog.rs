@@ -69,26 +69,20 @@ pub async fn refresh(app: &Shared, admin: Session) -> Result<()> {
     }
     let keys = app.cfg.publishers.clone();
     let sequence = catalog.sequence;
-    app.db
-        .write(move |tx| {
-            admin.check(tx)?;
-            let mut stmt = tx.prepare("SELECT signed FROM service_catalog WHERE id=1")?;
-            if let Some(saved) = stmt
-                .query_map([], |r| r.get::<_, Vec<u8>>(0))?
-                .next()
-                .transpose()?
-                && let Ok(prev) = Catalog::decode(&saved, &keys)
-                && (sequence < prev.sequence || sequence == prev.sequence && raw != saved)
-            {
-                return Err(Error::bad("目录版本回退或同版本内容不一致。"));
-            }
-            tx.execute(
-                "INSERT OR REPLACE INTO service_catalog(id,signed) VALUES(1,?1)",
-                [raw],
-            )?;
-            Ok(())
-        })
-        .await?;
+    let mut tx = app.db.pool.begin().await?;
+    admin.check(&mut tx).await?;
+    if let Some(saved) =
+        sqlx::query_scalar::<_, Vec<u8>>("SELECT signed FROM service_catalog WHERE id=1 FOR UPDATE")
+            .fetch_optional(&mut *tx)
+            .await?
+        && let Ok(prev) = Catalog::decode(&saved, &keys)
+        && (sequence < prev.sequence || sequence == prev.sequence && raw != saved)
+    {
+        return Err(Error::bad("目录版本回退或同版本内容不一致。"));
+    }
+    sqlx::query("INSERT INTO service_catalog(id,signed) VALUES(1,$1) ON CONFLICT(id) DO UPDATE SET signed=excluded.signed")
+        .bind(raw).execute(&mut *tx).await?;
+    tx.commit().await?;
     *app.managed.catalog.write().unwrap() = Some(catalog);
     Ok(())
 }
@@ -160,7 +154,7 @@ pub async fn stage(
         Error::bad("版本、平台、数据格式或应用归属不兼容。")
     })?;
     let session = admin.clone();
-    app.db.run(move |db| session.check(db)).await?;
+    session.check(&mut *app.db.pool.acquire().await?).await?;
     let ticket = secret();
     let path = app.managed.root.join("staging").join(&ticket);
     let mut staged = app.managed.staged.lock().await;

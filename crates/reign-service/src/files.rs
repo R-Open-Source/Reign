@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
 
-//! Whole-object writes. A published object is never opened for in-place writes.
-//! This lets Reign share immutable files safely across staged service releases.
+//! Local, rebuildable cache only. Persistent files use the Route object API.
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,7 +13,7 @@ use std::{
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FileStore {
+pub struct Cache {
     root: PathBuf,
     quota: Option<u64>,
     #[serde(skip)]
@@ -43,7 +42,7 @@ fn directory(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-impl FileStore {
+impl Cache {
     /// Called by the Reign host when issuing a bootstrap.
     pub fn new(root: PathBuf, quota: Option<u64>) -> Self {
         Self {
@@ -197,7 +196,7 @@ mod tests {
     #[test]
     fn quotas_namespaces_and_immutable_replacement() -> Result<()> {
         let d = tempfile::tempdir()?;
-        let fs = FileStore::new(d.path().to_owned(), Some(6));
+        let fs = Cache::new(d.path().to_owned(), Some(6));
         fs.put("alice", "a.bin", &b"abc"[..])?;
         fs::hard_link(d.path().join("alice/a.bin"), d.path().join("old"))?;
         assert!(fs.clone().put("bob", "other", &b"0000"[..]).is_err());
@@ -217,7 +216,7 @@ mod tests {
     #[test]
     fn symlinks_are_rejected() -> Result<()> {
         let d = tempfile::tempdir()?;
-        let s = FileStore::new(d.path().to_owned(), None);
+        let s = Cache::new(d.path().to_owned(), None);
         std::os::unix::fs::symlink(d.path(), d.path().join("bad"))?;
         assert!(s.put("bad", "x", &b"x"[..]).is_err());
         assert!(s.open("bad", "x").is_err());

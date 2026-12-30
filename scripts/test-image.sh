@@ -3,13 +3,14 @@
 # on the test host. Reign publishes only the two transports of one Route port.
 set -eu
 cd "$(dirname "$0")/.."
-export REIGN_IMAGE=${1:-reign:0.4.0-pre.1}
+export REIGN_IMAGE=${1:-reign:0.5.0-pre.1}
 docker image inspect "$REIGN_IMAGE" >/dev/null
 export REIGN_ROUTE_CHECK=${REIGN_ROUTE_CHECK:-"$PWD/target/debug/examples/route-check"}
 portal=${REIGN_PORTAL:-"$PWD/target/debug/reign-portal"}
+client=${REIGN_CLIENT:-"$PWD/target/debug/reign-client"}
 packages=${REIGN_TEST_PACKAGES:-}
-test -x "$portal" && test -x "$REIGN_ROUTE_CHECK" || {
-    echo '先编译测试主机的 reign-portal 和 route-check' >&2
+test -x "$portal" && test -x "$client" && test -x "$REIGN_ROUTE_CHECK" || {
+    echo '先编译测试主机的 reign-client、reign-portal 和 route-check' >&2
     exit 1
 }
 module=dist/preferences.wasm
@@ -21,6 +22,7 @@ tmp=$(mktemp -d)
 project="reign-check-$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
 compose() {
     if [ -n "${overlay:-}" ]; then set -- -f "$overlay" "$@"; fi
+    set -- -f "$tmp/infra.yaml" "$@"
     if [ -n "${REIGN_TEST_OVERRIDE:-}" ]; then
         docker compose -p "$project" --project-directory "$tmp" -f "$tmp/compose.yaml" -f "$REIGN_TEST_OVERRIDE" "$@"
     else
@@ -36,7 +38,7 @@ stop_adapter() {
 }
 cleanup() {
     stop_adapter
-    if [ -f "$tmp/compose.yaml" ]; then
+    if [ -f "$tmp/infra.yaml" ]; then
         compose down --volumes --timeout 8
         # The restore override detaches the original account volume. Some
         # Compose versions only remove volumes referenced by the last model.
@@ -89,12 +91,63 @@ if [ -n "$packages" ]; then
     REIGN_PUBLISHERS=$(cat "$packages/publisher.pub")
 fi
 python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$tmp/password"
+# Do not inherit a developer's cluster, bucket, access keys or secret files.
+unset REIGN_S3_CA_FILE REIGN_DATABASE_URL_FILE REIGN_S3_ENDPOINT_FILE REIGN_S3_REGION_FILE REIGN_S3_BUCKET_FILE \
+    REIGN_S3_ACCESS_KEY_FILE REIGN_S3_SECRET_KEY_FILE REIGN_S3_SESSION_TOKEN_FILE REIGN_S3_SESSION_TOKEN
+random_hex() { python3 -c 'import secrets; print(secrets.token_hex(16))'; }
+REIGN_TEST_ADMIN=$(random_hex)
+REIGN_S3_ACCESS_KEY=$(random_hex)
+REIGN_S3_SECRET_KEY=$(random_hex)
+pg_pass=$(random_hex)
+export REIGN_TEST_ADMIN REIGN_S3_ACCESS_KEY REIGN_S3_SECRET_KEY
+export REIGN_S3_BUCKET=reign-test REIGN_S3_ALLOW_HTTP=1 REIGN_S3_REGION=us-east-1 REIGN_S3_ENDPOINT=http://s3:9000
+export REIGN_DATABASE_URL="postgresql://reignops:$pg_pass@database:5432/reign?sslmode=disable"
+cat >"$tmp/infra.yaml" <<'YAML'
+services:
+  database:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: runner
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: ${REIGN_TEST_ADMIN}
+    tmpfs: ["/var/lib/postgresql/data:size=1g"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "runner", "-d", "postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+  s3:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: ${REIGN_S3_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${REIGN_S3_SECRET_KEY}
+      RUSTFS_CONSOLE_ENABLE: "false"
+      RUSTFS_VOLUMES: /data
+    ports: ["127.0.0.1::9000"]
+    tmpfs: ["/data:mode=1777,size=1g", "/logs:mode=1777,size=32m"]
+YAML
 compose config --quiet
+compose up -d --no-build --pull never --wait --wait-timeout 80 database s3
+compose exec -T database psql -v ON_ERROR_STOP=1 -U runner -d postgres <<SQL
+CREATE ROLE reignops LOGIN CREATEROLE CREATEDB PASSWORD '$pg_pass';
+CREATE DATABASE reign OWNER reignops;
+CREATE DATABASE recovered OWNER reignops;
+SQL
+s3=$(compose port s3 9000)
+cat >"$tmp/s3.curl" <<EOF
+user="$REIGN_S3_ACCESS_KEY:$REIGN_S3_SECRET_KEY"
+aws-sigv4="aws:amz:us-east-1:s3"
+EOF
+curl -q --noproxy '*' --silent --show-error --fail --retry 25 --retry-connrefused --retry-delay 1 \
+    --connect-timeout 3 --max-time 5 --config "$tmp/s3.curl" -X PUT "http://$s3/$REIGN_S3_BUCKET" -o /dev/null
 compose run --rm --no-deps --pull never -T reign check </dev/null
 compose run --rm --no-deps --pull never -T reign init < "$tmp/password"
+compose run --rm --no-deps --pull never -T reign storage-check </dev/null
+pin=$(compose run --rm --no-deps --pull never -T reign route-info </dev/null | awk '/^SHA-256 /{print $2}')
+test -n "$pin"
 compose run --rm --no-deps --pull never -T reign portal-create check --management \
     --address "127.0.0.1:$REIGN_ROUTE_PORT" > "$tmp/test.portal" </dev/null
-compose up -d --no-build --pull never --wait --wait-timeout 70
+compose up -d --no-deps --no-build --pull never --wait --wait-timeout 100 reign
 id=$(compose ps -q reign)
 docker inspect "$id" | python3 -c '
 import json,sys
@@ -107,6 +160,18 @@ assert not c["HostConfig"]["Privileged"]
 assert not any("docker.sock" in m["Destination"] for m in c["Mounts"])
 print("Route-only ports, license, unprivileged runtime and read-only root OK")
 '
+# No Portal is listening for these first-party login checks.
+route="route://127.0.0.1:$REIGN_ROUTE_PORT"
+if "$client" --server "$route" --username admin --fingerprint "$(random_hex)$(random_hex)" --approve --verify \
+    <"$tmp/password" > "$tmp/reject" 2>&1; then
+    echo 'unexpected login with a different trust root' >&2
+    exit 1
+fi
+for mode in auto tcp; do
+    set --
+    if [ "$mode" = tcp ]; then set -- --tcp; fi
+    "$client" --server "$route" --username admin --fingerprint "$pin" --approve --verify "$@" <"$tmp/password"
+done
 start_adapter
 python3 -B tests/e2e.py --disposable-port "$REIGN_PORT" < "$tmp/password"
 if [ -n "$packages" ]; then
@@ -115,7 +180,7 @@ fi
 test "$(compose ps -q reign)" = "$id"
 echo 'Service lifecycle kept the original Reign container'
 stop_adapter
-compose up -d --no-build --pull never --force-recreate --wait --wait-timeout 70
+compose up -d --no-deps --no-build --pull never --force-recreate --wait --wait-timeout 100 reign
 test "$(compose ps -q reign)" != "$id"
 start_adapter
 python3 -B - "$REIGN_ISSUER" "$tmp/password" <<'PY'
@@ -145,7 +210,7 @@ cat > "$tmp/archive.yaml" <<'YAML'
 services:
   reign:
     environment:
-      REIGN_DATABASE: /original/reign.sqlite3
+      REIGN_STATE_DIR: /original
     volumes:
       - accounts:/original
       - archive:/data
@@ -160,11 +225,12 @@ services:
       - restored:/data
 YAML
 overlay="$tmp/restored.yaml"
+export REIGN_DATABASE_URL="postgresql://reignops:$pg_pass@database:5432/recovered?sslmode=disable"
 compose run --rm --no-deps --pull never -T reign verify-backup --input /archive/snapshot </dev/null
 compose run --rm --no-deps --pull never -T reign restore --input /archive/snapshot </dev/null
 compose run --rm --no-deps --pull never -T reign portal-create check --management \
     --address "127.0.0.1:$REIGN_ROUTE_PORT" > "$tmp/test.portal" </dev/null
-compose up -d --no-build --pull never --force-recreate --wait --wait-timeout 80
+compose up -d --no-deps --no-build --pull never --force-recreate --wait --wait-timeout 100 reign
 start_adapter
 python3 -B - "$REIGN_ISSUER" "$tmp/password" <<'PY'
 import sys

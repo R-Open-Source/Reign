@@ -3,19 +3,21 @@
 
 //! Native service SDK. Startup identity is supplied once on the child's stdin.
 //! A service only exposes reverse Route calls, never a listening HTTP socket.
-#[cfg(all(doctest, feature = "sqlite"))]
+#[cfg(all(doctest, feature = "postgres"))]
 #[doc = include_str!("../../../docs/integration.md")]
 mod integration_examples {}
-#[cfg(feature = "sqlite")]
+#[cfg(feature = "postgres")]
 mod database;
 mod files;
+mod objects;
+pub use objects::*;
 mod resources;
-#[cfg(feature = "sqlite")]
-pub use database::{Migration, ServiceDb};
-pub use files::FileStore;
+#[cfg(feature = "postgres")]
+pub use database::ServiceDb;
+pub use files::Cache;
 pub use resources::*;
-#[cfg(feature = "sqlite")]
-pub use rusqlite;
+#[cfg(feature = "postgres")]
+pub use sqlx;
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -68,7 +70,16 @@ impl Bootstrap {
     }
 
     /// Call only once migrations and local health checks have succeeded.
-    pub async fn serve(mut self, handler: Arc<dyn Host>) -> Result<()> {
+    pub async fn serve(self, handler: Arc<dyn Host>) -> Result<()> {
+        self.serve_with_init(handler, async { Ok(()) }).await
+    }
+    /// This future may use the managed file channel. It must finish before
+    /// the candidate can receive user calls. An error aborts the cutover.
+    pub async fn serve_with_init(
+        mut self,
+        handler: Arc<dyn Host>,
+        init: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<()> {
         ensure!(
             self.address.ip().is_loopback(),
             "managed gateway must be local"
@@ -106,7 +117,19 @@ impl Bootstrap {
         if let Some(resources) = &self.resources {
             let _ = resources.channel.set(Arc::downgrade(&connection));
         }
-        renew(connection, grant).await
+        let worker = renew(connection.clone(), grant);
+        tokio::pin!(worker);
+        let initialize = async {
+            init.await?;
+            let reply = connection.unary(core("instances.ready"), "{}").await?;
+            ensure!(reply.as_ref() == br#"{"ok":true}"#, "ready refused");
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {biased;
+            result=&mut worker=>{result?;anyhow::bail!("connection closed before readiness")}
+            result=initialize=>result?,
+        }
+        worker.await
     }
 }
 pub fn core(operation: &str) -> Open {

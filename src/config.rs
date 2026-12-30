@@ -12,7 +12,7 @@ use url::Url;
 pub struct Config {
     pub issuer: String,
     pub bind: SocketAddr,
-    pub database: PathBuf,
+    pub state_dir: PathBuf,
     pub module_dir: PathBuf,
     #[serde(default)]
     pub clients: Vec<Client>,
@@ -20,6 +20,8 @@ pub struct Config {
     pub route_bind: SocketAddr,
     #[serde(default = "default_private")]
     pub service_bind: SocketAddr,
+    #[serde(default = "default_startup_seconds")]
+    pub service_startup_seconds: u64,
     #[serde(default)]
     pub route_port: Option<u16>,
     #[serde(default)]
@@ -32,6 +34,9 @@ pub use reign_package::{Client, valid_id};
 fn default_route() -> SocketAddr {
     "127.0.0.1:8788".parse().unwrap()
 }
+fn default_startup_seconds() -> u64 {
+    180
+}
 fn default_private() -> SocketAddr {
     "127.0.0.1:8789".parse().unwrap()
 }
@@ -43,16 +48,27 @@ impl Config {
                 .with_context(|| format!("无法读取 {}", path.display()))?,
         )?;
         let base = path.parent().unwrap_or(Path::new("."));
-        cfg.database = base.join(&cfg.database);
+        cfg.state_dir = base.join(&cfg.state_dir);
         cfg.module_dir = base.join(&cfg.module_dir);
+        if let Ok(seconds) = std::env::var("REIGN_SERVICE_STARTUP_SECONDS") {
+            cfg.service_startup_seconds = seconds.parse().context("服务启动时间必须为整数秒")?;
+        }
+        ensure!(
+            (15..=86400).contains(&cfg.service_startup_seconds),
+            "服务启动时间须为 15 至 86400 秒"
+        );
         if let Ok(issuer) = std::env::var("REIGN_ISSUER") {
             cfg.issuer = issuer;
         }
         if let Ok(bind) = std::env::var("REIGN_BIND") {
             cfg.bind = bind.parse().context("REIGN_BIND 格式不正确")?;
         }
-        if let Some(db) = std::env::var_os("REIGN_DATABASE") {
-            cfg.database = db.into();
+        ensure!(
+            std::env::var_os("REIGN_DATABASE").is_none(),
+            "不再支持旧数据库文件配置，请使用离线迁移工具和 REIGN_DATABASE_URL"
+        );
+        if let Some(dir) = std::env::var_os("REIGN_STATE_DIR") {
+            cfg.state_dir = dir.into();
         }
         if let Some(dir) = std::env::var_os("REIGN_MODULE_DIR") {
             cfg.module_dir = dir.into();
@@ -120,10 +136,7 @@ impl Config {
     }
 
     pub fn data_dir(&self) -> PathBuf {
-        self.database
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join("managed")
+        self.state_dir.join("managed")
     }
     pub fn server_name(&self) -> String {
         Url::parse(&self.issuer)
@@ -138,6 +151,29 @@ impl Config {
     }
 }
 
+pub fn optional_secret(key: &str) -> Result<Option<String>> {
+    let value = std::env::var(key).ok();
+    let file = std::env::var_os(format!("{key}_FILE")).filter(|s| !s.is_empty());
+    if let Some(path) = file {
+        ensure!(
+            value.as_deref().is_none_or(str::is_empty),
+            "请勿同时设置 {key} 和 {key}_FILE"
+        );
+        let raw = std::fs::read_to_string(path).with_context(|| format!("无法读取 {key}_FILE"))?;
+        let raw = raw.trim_end_matches(['\n', '\r']);
+        ensure!(
+            !raw.is_empty() && raw.len() <= 16384 && !raw.chars().any(char::is_control),
+            "{key}_FILE 无效"
+        );
+        Ok(Some(raw.into()))
+    } else {
+        Ok(value.filter(|v| !v.is_empty()))
+    }
+}
+pub fn required_secret(key: &str) -> Result<String> {
+    optional_secret(key)?.with_context(|| format!("需要配置 {key} 或 {key}_FILE"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,6 +184,7 @@ mod tests {
             id: "example".into(),
             name: "Example".into(),
             device_flow: false,
+            native_login: false,
             scopes: vec!["profile".into()],
             redirect_uris: vec![
                 "http://127.0.0.1/auth/callback".into(),

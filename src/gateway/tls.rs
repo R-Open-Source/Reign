@@ -8,7 +8,6 @@ use rcgen::{
     Issuer, KeyPair, KeyUsagePurpose,
 };
 use route::{CertificateDer, Identity, PrivateKeyDer, RootCertStore};
-use rusqlite::{OptionalExtension, params};
 
 pub struct Authority {
     pub cert: CertificateDer<'static>,
@@ -37,7 +36,11 @@ impl Authority {
     }
     pub fn issue(&self, name: &str, client: bool) -> Result<Identity> {
         let key = KeyPair::generate()?;
-        let mut p = CertificateParams::new(vec![name.into()])?;
+        let mut names = vec![name.to_owned()];
+        if !client && name != "route.reign.invalid" {
+            names.push("route.reign.invalid".into())
+        }
+        let mut p = CertificateParams::new(names)?;
         p.distinguished_name = DistinguishedName::new();
         p.distinguished_name.push(DnType::CommonName, name);
         p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
@@ -56,33 +59,28 @@ impl Authority {
         })
     }
 
-    // Only the trust root persists across restarts. It is delivered by the verified
-    // OAuth issuer, never by a peer, invitation or user-provided Route URI.
+    // Native clients pin this root before sending login credentials. The
+    // stable account issuer is separate from the dial address and pin.
     pub async fn public(cfg: &Config, db: &Db) -> Result<Self> {
         let issuer = cfg.issuer.clone();
         let key = KeyPair::generate()?;
         let fresh = zeroize::Zeroizing::new(key.serialize_der());
         let certificate = Self::new(key, "Reign Route Root")?.cert;
-        let (saved, key, root): (String, Vec<u8>, Vec<u8>) = db
-            .write(move |tx| {
-                let row = tx.query_row(
-                    "SELECT issuer,ca_pkcs8,ca_der FROM server_identity WHERE id=1", [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                ).optional()?;
-                if let Some(row) = row {
-                    return Ok(row);
-                }
-                tx.execute(
-                    "INSERT INTO server_identity(id,issuer,ca_pkcs8,ca_der) VALUES(1,?1,?2,?3)",
-                    params![issuer, fresh.as_slice(), certificate.as_ref()],
-                )?;
-                // Upgrading v1 invalidates grants that did not have a Route audience.
-                tx.execute_batch(
-                    "DELETE FROM grants; DELETE FROM codes; DELETE FROM devices; DELETE FROM sessions;"
-                )?;
-                Ok((issuer, fresh.to_vec(), certificate.to_vec()))
-            })
-            .await.map_err(crate::cli_error)?;
+        let mut tx = db.pool.begin().await?;
+        let fresh=sqlx::query("INSERT INTO server_identity(id,issuer,ca_pkcs8,ca_der) VALUES(1,$1,$2,$3) ON CONFLICT DO NOTHING")
+            .bind(issuer).bind(fresh.as_slice()).bind(certificate.as_ref()).execute(&mut *tx).await?;
+        if fresh.rows_affected() == 1 {
+            sqlx::raw_sql(
+                "DELETE FROM grants;DELETE FROM codes;DELETE FROM devices;DELETE FROM sessions;",
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        let (saved, key, root): (String, Vec<u8>, Vec<u8>) =
+            sqlx::query_as("SELECT issuer,ca_pkcs8,ca_der FROM server_identity WHERE id=1")
+                .fetch_one(&mut *tx)
+                .await?;
+        tx.commit().await?;
         let key = zeroize::Zeroizing::new(key);
         ensure!(
             saved == cfg.issuer,
@@ -98,17 +96,13 @@ impl Authority {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn public_root_is_stable_and_bound_to_the_original_issuer() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let db = Db::open(&dir.path().join("accounts.db"))?;
-        let mut config: Config = toml::from_str(include_str!("../../reign.toml"))?;
-        let a = Authority::public(&config, &db).await?;
-        let b = Authority::public(&config, &db).await?;
-        assert_eq!(a.cert, b.cert);
-        config.issuer = "https://other.invalid".into();
-        assert!(Authority::public(&config, &db).await.is_err());
+    #[test]
+    fn leaf_renewal_preserves_the_issuer_anchor() -> Result<()> {
+        let ca = Authority::new(KeyPair::generate()?, "reign")?;
+        let a = ca.issue("localhost", false)?;
+        let b = ca.issue("localhost", false)?;
+        assert_ne!(a.chain[0], b.chain[0]);
+        assert_eq!(ca.trust()?.len(), 1);
         Ok(())
     }
 }

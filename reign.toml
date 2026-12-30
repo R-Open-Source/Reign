@@ -1,14 +1,17 @@
-# 服务端公开地址必须与浏览器看到的来源一致。非回环地址请配置 HTTPS 反向代理。
+# issuer 是稳定的账号来源和管理 Portal 的本地地址。导入旧实例时保留原值。
+# 自有客户端直接连 route://主机:8788，首次核对 reign route-info 给出的指纹。
+# PostgreSQL 和 S3 的连接信息通过环境或 *_FILE 注入，勿写入此文件。
 issuer = "http://localhost:8780"
 bind = "127.0.0.1:8780"
-database = "data/reign.sqlite3"
+state_dir = "data"
 module_dir = "plugins"
 
-# 原生应用不分发 client_secret。省略回环端口表示由系统临时分配。
+# native_login 只为受信任的自有应用开启。浏览器 OAuth 的回调端口由系统分配。
 [[clients]]
 id = "reign-cli"
 name = "Reign CLI"
 redirect_uris = ["http://127.0.0.1/auth/callback", "http://[::1]/auth/callback"]
 device_flow = true
+native_login = true
 # 仅在安装对应模块后，才能申请该模块的权限。
 scopes = ["profile", "offline_access", "preferences:read", "preferences:write"]

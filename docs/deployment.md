@@ -1,8 +1,8 @@
-# Reign 0.4 预发布版的部署与验收
+# Reign 0.5 预发布版的部署与验收
 
 ## 私有网络
 
-一个 Compose 项目运行一个 Reign 容器，使用一个独立的 `accounts` 数据卷。不要把同一数据卷同时交给多个 Reign 实例。容器根文件系统只读，主进程以 UID/GID 10001 运行，不使用 Docker socket。原生服务依赖数据卷具备执行权限。
+一个 Compose 项目运行一个 Reign 容器，使用一个独立的 `accounts` 数据卷。不要把同一数据卷同时交给多个 Reign 实例。容器根文件系统只读，主进程以 UID/GID 10001 运行，不使用 Docker socket。原生服务依赖数据卷具备执行权限。账号和日志使用 PostgreSQL。受管服务需要数据库时，由 Reign 在同一专用集群上分配独立业务库。公共文件存储接入一个 S3 私有桶。
 
 | 入口 | 位置 | 使用方式 |
 | --- | --- | --- |
@@ -16,6 +16,24 @@
 ## 首次部署
 
 已有离线包的目录中含 `deploy/compose.yaml`、`deploy/reign.toml` 和 `deploy/plugins/`。源码用户在仓库根目录执行部署命令。空的 `plugins/` 目录需要保留。
+
+### 一次性准备 PostgreSQL 和 S3
+
+默认 Compose 仅启动 Reign。PostgreSQL 和 S3 可使用已有基础设施。应用无需分别填写数据库或对象存储凭据。本版支持 PostgreSQL 17 和 18。启动时先检查主版本，其他版本会在数据库写入前被拒绝。下例使用 PostgreSQL 17，Docker 运行镜像包含 PostgreSQL 18 的 `pg_dump`、`pg_restore` 和依赖，不带数据库服务器。原生运行需将支持 Zstandard 的匹配版客户端加入 PATH，建议客户端与服务器使用同一主版本。自备客户端需预先验证备份和恢复。跨版本导入受 PostgreSQL 工具的兼容性限制。[pg_dump 官方说明](https://www.postgresql.org/docs/18/app-pgdump.html)
+
+用集群管理员在专用 PostgreSQL 实例中执行以下 `psql` 命令。选用独立的非超级用户。Reign 要在安装、更新及恢复时创建受限角色和数据库。若托管平台无法授予这些权限，请先调整实例。
+
+```sql
+CREATE ROLE reignops LOGIN NOSUPERUSER CREATEDB CREATEROLE;
+\password reignops
+CREATE DATABASE reign OWNER reignops;
+```
+
+- 设置 `REIGN_DATABASE_URL`，支持 `postgresql://用户:密码@主机:端口/库名`。按 URL 规则编码用户名和密码。默认 `sslmode=verify-full`，私有 CA 可通过 `sslrootcert=/run/secrets/pg-ca.crt` 指定容器内只读文件。证书须同时可供主进程、组件和归档工具读取。仅在明确隔离的数据库链路使用 `?sslmode=disable`。
+- 使用专用的空账号库，不要使用事务级连接复用代理。Reign 使用 PostgreSQL 会话锁和卷锁，禁止两个实例管理同一个库或卷。首次 `init` 会撤销 PUBLIC 对账号库的访问。每次业务库切换会暂时同时占用两份库空间。主连接池最多 16 个连接，另有锁连接、运维连接与业务连接，按并行服务数预留容量。
+- 需要文件存储时预建一个不公开的 S3 兼容桶。Reign 使用路径式访问，按 `reign/<实例>/<服务>/<随机对象 ID>` 分区。只给该部署在桶内写入、读取、检查、删除及分片上传和终止上传的权限。不要让生命周期规则提前删除活跃对象或恢复点引用。可为未完成的分片上传设置到期清理。启用桶版本控制时自行管理非当前版本的保留策略。
+- `REIGN_S3_ENDPOINT` 填服务根地址，不能有用户信息、额外路径、查询或片段。默认使用 HTTPS。内网测试使用 HTTP 需显式设置 `REIGN_S3_ALLOW_HTTP=1`。S3 连接仅在宿主与存储之间使用，客户端登录和传输只走 Route。仅使用账号或无持久文件的服务可不设 S3，声明了文件的服务不能回退到本地目录。
+- Reign 先在状态卷的工作区暂存输入、压缩、比较大小，再上传。读取时校验后再返回。为并发传输预留原始文件和编码副本的空间。原始大小用于限额，实际存储仅统计当前映射的对象内容，不包含桶内历史版本、暂存区或恢复点。
 
 ### 配置私有地址及软件发布者
 
@@ -34,12 +52,27 @@ mkdir -p "$HOME/.config/reign"
 REIGN_ROUTE_HOST=192.168.1.50
 REIGN_ROUTE_PORT=8788
 REIGN_PORT=8780
+REIGN_DATABASE_URL='postgresql://reignops:替换为编码后的密码@pg.example.net:5432/reign?sslmode=verify-full'
+REIGN_S3_ENDPOINT=https://objects.example.net
+REIGN_S3_REGION=us-east-1
+REIGN_S3_BUCKET=reign-private
+REIGN_S3_ACCESS_KEY='替换为受限访问密钥ID'
+REIGN_S3_SECRET_KEY='替换为秘密访问密钥'
 REIGN_PUBLISHERS=替换为发布公钥
 ```
 
+限制 `.env` 文件的读取权限。环境变量会出现在有权查看容器配置的工具中。生产可用 Compose secrets 或只读挂载，通过对应的 `_FILE` 变量传入数据库 URL 和 S3 配置。值和文件只选一种。文件路径是容器内的路径，UID 10001 需要读取权限。不要把密钥提交到仓库、服务清单或镜像。
+
 | 配置 | 默认值及说明 |
 | --- | --- |
-| `REIGN_IMAGE` | `reign:0.4.0-pre.1` |
+| `REIGN_IMAGE` | `reign:0.5.0-pre.1` |
+| `REIGN_DATABASE_URL` | 必填，或用 `REIGN_DATABASE_URL_FILE`。旧的 `REIGN_DATABASE` 已禁用 |
+| `REIGN_STATE_DIR` | 镜像内为 `/data`，持久保存卷标识、配置密钥、签名包、恢复点与工作区。原生运行也可在 `reign.toml` 配置 `state_dir` |
+| `REIGN_S3_ENDPOINT`、`REIGN_S3_BUCKET` | S3 根地址和预建桶名 |
+| `REIGN_S3_CA_FILE` | 可选，挂载到容器的私有 CA PEM 证书文件。仍执行证书链和主机名验证 |
+| `REIGN_S3_REGION` | 默认 `us-east-1`，与存储端签名区域保持一致 |
+| `REIGN_S3_ACCESS_KEY`、`REIGN_S3_SECRET_KEY`、`REIGN_S3_SESSION_TOKEN` | ID、秘密密钥和可选的临时会话令牌。临时凭据过期前需更换并重建 Reign 容器 |
+| `REIGN_SERVICE_STARTUP_SECONDS` | 默认 180 秒，范围 15 至 86400。大型旧数据导入前可提高初始化和探测超时 |
 | `REIGN_ROUTE_HOST` | `127.0.0.1`，仅允许宿主机本地连接。跨机器使用时换为私有接口 IP |
 | `REIGN_ROUTE_PORT` | `8788`，宿主机的 TCP 与 UDP 端口。设备入口使用相同的端口 |
 | `REIGN_PORT` | `8780`，浏览器设备的回环端口。不会发布为 Docker 主机端口 |
@@ -56,19 +89,25 @@ REIGN_PUBLISHERS=替换为发布公钥
 # 在交付目录中核对文件。macOS 可用 shasum -a 256 -c SHA256SUMS
 sha256sum -c SHA256SUMS
 cd deploy
-docker load -i ../reign-0.4.0-pre.1-linux-amd64.tar
-# ARM64 主机使用 ../reign-0.4.0-pre.1-linux-arm64.tar
+docker load -i ../reign-0.5.0-pre.1-linux-amd64.tar
+# ARM64 主机使用 ../reign-0.5.0-pre.1-linux-arm64.tar
 docker compose config --quiet
 docker compose run --rm --no-deps --pull never reign check
 docker compose run --rm --no-deps --pull never reign init admin
+# 已配置 S3 时进行一次独立写入、回读和删除
+docker compose run --rm --no-deps --pull never reign storage-check
 docker compose up -d --no-build --pull never --wait
 docker compose exec reign /reign health
 docker compose ps
 ```
 
-两种镜像均标记为 `reign:0.4.0-pre.1`，同一台主机只导入所需架构。首次初始化请交互输入管理员密码，之后无需再运行 `init`。原生服务安装或更新在网页上完成。
+两种镜像均标记为 `reign:0.5.0-pre.1`，同一台主机只导入所需架构。首次初始化请交互输入管理员密码，之后无需再运行 `init`。原生服务安装或更新在网页上完成。
 
-### 从另一台设备连接
+### 连接自有应用
+
+在服务器上执行 `docker compose exec -T reign /reign route-info --address 192.168.1.50:8788`。将地址和指纹通过可信渠道交给用户。该选项只控制展示地址。用户填写 `route://192.168.1.50:8788` 并核对指纹，之后可以在应用内部登录。命令行可用 `reign-client --server route://192.168.1.50:8788 --verify` 进行同样的检查。详见[客户端流程](native-login.md)。
+
+### 从另一台设备管理
 
 通过现有受信管理通道，在浏览器设备上把入口文件保存到私有目录。以下示例假设 SSH 主机别名为 `home-server`，部署目录为 `/data/reign`。实际地址和目录按自己的环境替换。
 
@@ -93,11 +132,10 @@ docker compose exec reign /reign reset-password admin
 
 ## 备份与升级
 
-- 0.4 提供 `backup`、`verify-backup` 和 `restore`。优先阅读[数据、日志和恢复操作手册](recovery.md)。整卷操作与在线服务互斥。恢复需要空卷、相同 issuer 及相应的签名信任配置。还要升级管理设备上的 `reign-portal`，旧入口程序没有新管理页的 Route 操作。
-- 停止 Reign 后备份完整的 `/data` 卷、`reign.toml`、`.env` 和可选 `plugins/`。卷包含账号库、信任根私钥、服务快照、制品和业务数据，应按敏感数据保管。另行备份发布私钥。不要用 `docker compose down -v` 升级。
-- 0.1.0 升级时保留 Compose 项目名、账号卷和 issuer。首次建立 Route 身份会清除旧会话和旧令牌，用户及 Wasm 存储保留。新版数据库不允许直接降级。恢复旧版时使用升级前的完整备份。
-- 新镜像导入后，在同一项目执行 `docker compose up -d --no-build --pull never --wait`。确认 `/reign health`、账号登录和受管服务状态。首次改为私有入口还需签发设备文件。
-- 核心镜像更新和单个软件服务的版本切换是两项操作。后者见[接入与发布](services.md)。更新需要候选数据副本、制品和解压空间。SDK 发布的只读文件可共享硬链接，跨文件系统或不支持硬链接时会复制。手动备份和整卷备份独立复制。
+- SQLite 实例必须先[离线导出再导入](recovery.md#从-sqlite-离线迁移)。旧组件不会启动。请在保留原卷与离线备份的前提下升级。
+- PostgreSQL 实例使用 `backup`、`verify-backup` 和 `restore`。停服且锁定整个实例后，备份覆盖主库、业务库、S3 活跃对象、状态卷里的必要文件和恢复点。仅复制 `/data` 不能恢复整套数据。见[恢复手册](recovery.md)。
+- 后续升级核心镜像时保留账号库、状态卷、S3 桶、`issuer`、发布公钥和 Compose 项目名。先备份并停止旧实例，再用同项目名启动新镜像。不要用 `docker compose down -v` 升级。同步更新管理设备上的 `reign-portal`。
+- 单个软件在服务中心更新。更新会克隆业务数据库并复制 S3 对象引用，手动备份会另存文件内容。保留空间供部署、数据库克隆和失败回退。详见[原生服务发布](services.md)。
 
 ## 从源码构建和测试
 
@@ -110,18 +148,18 @@ rustup target add wasm32-unknown-unknown
 REIGN_PACK="$PWD/target/release/reign-pack" python3 -B tests/services.py --browser
 
 docker compose -f compose.yaml -f compose.build.yaml build
-./scripts/test-image.sh reign:0.4.0-pre.1
+./scripts/test-image.sh reign:0.5.0-pre.1
 ./scripts/package.sh
 ```
 
-`test.sh` 使用临时账号库和真实 Route 连接。浏览器测试同样会创建独立实例，支持 `CHROMIUM_PATH`。镜像测试依赖运行测试的宿主机可执行的 `reign-portal` 和 `route-check`。可通过 `REIGN_PORTAL` 和 `REIGN_ROUTE_CHECK` 指定路径。执行完整原生服务回归时，先为对应容器平台编译静态 `relay-lab`，再生成一次性签名样例。
+`test.sh` 需要 Python 3.9+、本地 PostgreSQL 服务端和客户端工具（含 `initdb`、`pg_ctl`、`psql`、`pg_dump`、`pg_restore`）。以普通用户运行。它会创建临时账号库并使用真实 Route 连接。服务联调还需预建专用的测试桶，设置 `REIGN_TEST_S3_ENDPOINT`、`REIGN_TEST_S3_BUCKET`、`REIGN_TEST_S3_ACCESS_KEY`、`REIGN_TEST_S3_SECRET_KEY` 和需要的 `REIGN_TEST_S3_REGION` 或 `REIGN_TEST_S3_ALLOW_HTTP`。不要复用生产凭据。浏览器测试同样会创建独立实例，支持 `CHROMIUM_PATH`。镜像测试依赖运行测试的宿主机可执行的 `reign-portal`、`reign-client` 和 `route-check`。可通过 `REIGN_PORTAL`、`REIGN_CLIENT` 和 `REIGN_ROUTE_CHECK` 指定路径。Docker 测试独立创建 PostgreSQL 和 RustFS，需预先准备 `postgres:17` 和 `rustfs/rustfs:latest` 镜像以及支持 SigV4 的 curl。执行完整原生服务回归时，先为对应容器平台编译静态 `relay-lab`，再生成一次性签名样例。
 
 ```sh
 work=$(mktemp -d)
 REIGN_PACK="$PWD/target/release/reign-pack" python3 -B tests/services.py \
   --build-for linux-amd64 --program target/x86_64-unknown-linux-musl/release/relay-lab \
   --releases "$work"
-REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh reign:0.4.0-pre.1
+REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh reign:0.5.0-pre.1
 ```
 
 在 ARM64 目标上把两个架构名换成 `linux-arm64` 和 `aarch64-unknown-linux-musl`。完成后删除这次创建的样例目录。镜像测试使用随机 Compose 项目名和独立卷，会核对端口、权限、OAuth、Route、服务安装、恢复及重建持久性。
@@ -130,7 +168,7 @@ REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh reign:0.4.0-pre.1
 
 ### 生成离线预发布包
 
-在[下载页](https://github.com/R-Open-Source/Reign/releases)中选择服务器架构对应的 `reign-<version>-linux-<arch>.tar.gz`。解压外层压缩包后再用 `docker load` 加载里面的 `.tar` 文件。`bin/` 包含与该平台匹配的 `reign-portal`、`reign-client` 和 `reign-pack`。Apple 芯片 Mac 的工具包只包含本机工具及其许可，服务器镜像另行下载。
+在[下载页](https://github.com/R-Open-Source/Reign/releases)中选择服务器架构对应的 `reign-<version>-linux-<arch>.tar.gz`。解压外层压缩包后再用 `docker load` 加载里面的 `.tar` 文件。`bin/` 包含离线导出工具 `migrate-sqlite.py`，以及与该平台匹配的 `reign-portal`、`reign-client` 和 `reign-pack`。Linux 包中的 `POSTGRES-NOTICES` 列出归档工具及来源。Apple 芯片 Mac 的工具包包含本机工具、离线迁移脚本和说明，服务器镜像另行下载。
 
 自行打包时先按照前文生成镜像和 Wasm 模块。将 `preferences.wasm` 放进 `dist/`。为需要的目标编译三个工具后，把它们的目录交给 `scripts/bundle.py`。
 

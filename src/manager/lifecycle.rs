@@ -8,7 +8,7 @@ use crate::{
     error::{Error, Result},
 };
 use anyhow::{Context, ensure};
-use rusqlite::params;
+
 use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
@@ -123,7 +123,7 @@ pub async fn recheck(app: &Shared, admin: &Option<Session>) -> Result<()> {
         if !session.user.admin {
             return Err(Error::forbidden());
         }
-        app.db.run(move |db| session.check(db)).await?;
+        session.check(&mut *app.db.pool.acquire().await?).await?;
     }
     Ok(())
 }
@@ -264,16 +264,14 @@ impl Manager {
             line.actor = by.clone();
             line.elapsed = Some(elapsed);
             app.logs.send(line);
-            if let Err(error) = app.db.write(move |tx| {
-                tx.execute(
-                    "INSERT INTO service_events(actor,service_id,action,result,package_digest,elapsed_ms)
-                     VALUES(?1,?2,?3,?4,?5,?6)",
-                    params![by, service, label, outcome, digest, elapsed],
-                )?;
-                if !success{crate::audit::record(tx,&by,&service,label,"failure",&digest)?;}
-                tx.execute("DELETE FROM service_events WHERE id <= (SELECT max(id)-1000 FROM service_events)", [])?;
+            if let Err(error)=app.db.write(move|tx|Box::pin(async move{
+                sqlx::query("INSERT INTO service_events(actor,service_id,action,result,package_digest,elapsed_ms)
+                     VALUES($1,$2,$3,$4,$5,$6)")
+                     .bind(&by).bind(&service).bind(label).bind(outcome).bind(&digest).bind(elapsed).execute(&mut *tx).await?;
+                if !success{crate::audit::record(tx,&by,&service,label,"failure",&digest).await?;}
+                sqlx::query("DELETE FROM service_events WHERE id <= (SELECT max(id)-1000 FROM service_events)").execute(tx).await?;
                 Ok(())
-            }).await {
+            })).await{
                 eprintln!("写入服务操作记录失败 {}", crate::cli_error(error));
             }
             let mut slots = app.managed.slots.write().unwrap();
@@ -457,6 +455,7 @@ async fn apply_change(
             Action::Restore(_) => Some("before-restore"),
             Action::Install(_)
                 if migrating
+                    && a.manifest_version == 3
                     && b.database
                         .as_ref()
                         .is_none_or(|db| db.backup_before_migration) =>
@@ -489,30 +488,25 @@ async fn apply_change(
     }
     if replacing {
         manager.phase(id, "创建数据恢复点");
-        let root = manager.root.clone();
-        let before = old.cloned();
-        let after = next.clone();
-        let name = id.to_owned();
-        let data = next.data_id.clone();
-        app.db
-            .write(move |tx| {
-                tx.execute(
-                    "INSERT INTO inactive_data VALUES(?1,?2)",
-                    params![name, data],
-                )?;
-                Ok(())
-            })
+        sqlx::query("INSERT INTO inactive_data VALUES($1,$2)")
+            .bind(id)
+            .bind(&next.data_id)
+            .execute(&app.db.pool)
             .await?;
-        let restore = if let Action::Restore(b) = action {
-            Some(b.clone())
+        let dest = store::data_path(&manager.root, next)?;
+        store::directory_parent(&dest)?;
+        resources::directory(&dest, true)?;
+        if let Action::Restore(b) = action {
+            backup::restore(app, b, next).await?;
         } else {
-            None
-        };
-        tokio::task::spawn_blocking(move || match restore {
-            Some(b) => backup::restore(&root, &b, &after),
-            None => store::stage_data(&root, before.as_ref(), &after),
-        })
-        .await??;
+            if let Some(prev) = old {
+                app.objects
+                    .copy_refs(id, &prev.data_id, &next.data_id)
+                    .await?;
+            }
+            crate::postgres::stage(app, old, next, None).await?;
+        }
+        app.objects.check_quota(next).await?;
     }
     recheck(app, admin).await?;
     let migrating = matches!(action, Action::Restore(b) if b.needs_migration(next));
@@ -592,53 +586,52 @@ async fn commit(
     };
     let by = actor(admin);
     let json = serde_json::to_string(next).context("安装记录序列化失败")?;
-    let next = next.clone();
-    let old = old.cloned();
-    let admin = admin.clone();
-    app.db
-        .write(move |tx| {
-            if let Some(s) = admin {
-                s.check(tx)?;
-            }
-            if let Some(prev) = old {
-                if !next.enabled
-                    || restore
-                    || prev.active.clients != next.active.clients
-                    || prev.active.manifest.capabilities != next.active.manifest.capabilities
-                    || prev.active.manifest.operations != next.active.manifest.operations
-                {
-                    for c in &prev.active.clients {
-                        for table in ["grants", "codes", "devices"] {
-                            tx.execute(
-                                &format!("DELETE FROM {table} WHERE client_id=?1"),
-                                [&c.id],
-                            )?;
-                        }
-                    }
-                    for c in &prev.active.clients {
-                        tx.execute(
-                            "DELETE FROM pending WHERE json_extract(request,'$.client_id')=?1",
-                            [&c.id],
-                        )?;
-                    }
+    let mut tx = app.db.pool.begin().await?;
+    if let Some(s) = admin {
+        s.check(&mut tx).await?;
+    }
+    if let Some(prev) = old {
+        if !next.enabled
+            || restore
+            || prev.active.clients != next.active.clients
+            || prev.active.manifest.capabilities != next.active.manifest.capabilities
+            || prev.active.manifest.operations != next.active.manifest.operations
+        {
+            for c in &prev.active.clients {
+                for table in ["grants", "codes", "devices"] {
+                    sqlx::query(&format!("DELETE FROM {table} WHERE client_id=$1"))
+                        .bind(&c.id)
+                        .execute(&mut *tx)
+                        .await?;
                 }
-                if prev.data_id != next.data_id {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO inactive_data VALUES(?1,?2)",
-                        params![prev.active.id(), prev.data_id],
-                    )?;
-                }
+                sqlx::query("DELETE FROM pending WHERE request::jsonb->>'client_id'=$1")
+                    .bind(&c.id)
+                    .execute(&mut *tx)
+                    .await?;
             }
-            tx.execute(
-                "DELETE FROM inactive_data WHERE service_id=?1 AND data_id=?2",
-                params![next.active.id(), next.data_id],
-            )?;
-            crate::audit::record(tx, &by, next.active.id(), label, "success", &target)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO installed(service_id,record) VALUES(?1,?2)",
-                params![next.active.id(), json],
-            )?;
-            Ok(())
-        })
-        .await
+        }
+        if prev.data_id != next.data_id {
+            sqlx::query("INSERT INTO inactive_data VALUES($1,$2) ON CONFLICT DO NOTHING")
+                .bind(prev.active.id())
+                .bind(&prev.data_id)
+                .execute(&mut *tx)
+                .await?;
+            if prev.active.manifest.manifest_version < 3 {
+                sqlx::query("DELETE FROM legacy_rows WHERE service_id=$1")
+                    .bind(prev.active.id())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+    }
+    sqlx::query("DELETE FROM inactive_data WHERE service_id=$1 AND data_id=$2")
+        .bind(next.active.id())
+        .bind(&next.data_id)
+        .execute(&mut *tx)
+        .await?;
+    crate::audit::record(&mut tx, &by, next.active.id(), label, "success", &target).await?;
+    sqlx::query("INSERT INTO installed(service_id,record) VALUES($1,$2) ON CONFLICT(service_id) DO UPDATE SET record=excluded.record")
+        .bind(next.active.id()).bind(json).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
 }

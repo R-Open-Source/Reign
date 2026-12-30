@@ -20,6 +20,7 @@ use tokio::sync::oneshot;
 
 pub struct Pending {
     pub expected: Registration,
+    pub files: Option<crate::objects::Binding>,
     pub generation: u64,
     pub tx: oneshot::Sender<(Connection, u64)>,
 }
@@ -40,6 +41,7 @@ impl Gateway {
         expected: Registration,
         generation: u64,
         data_dir: PathBuf,
+        files: Option<crate::objects::Binding>,
     ) -> Result<Approval> {
         let identity = self.private.issue("instance.localhost", true)?;
         let cert = identity.chain[0].as_ref().to_vec();
@@ -57,6 +59,7 @@ impl Gateway {
             cert.clone(),
             Pending {
                 expected,
+                files,
                 generation,
                 tx,
             },
@@ -76,6 +79,8 @@ impl Gateway {
 pub struct Channel {
     expected: Mutex<Option<Pending>>,
     registered: tokio::sync::Notify,
+    files: std::sync::OnceLock<Option<crate::objects::Binding>>,
+    prepared: std::sync::OnceLock<()>,
     identity: std::sync::OnceLock<Registration>,
     epoch: std::sync::atomic::AtomicU64,
 }
@@ -108,12 +113,30 @@ impl Host for RegistrationHost {
         Ok(Principal::new(id, secret(), u32::MAX))
     }
     async fn authorize(&self, session: &SessionInfo, o: &route::Open) -> route::Result<Admission> {
+        if o.operation == "instances.files" {
+            let mut expected = reign_service::file_open();
+            expected.budget_ms = o.budget_ms;
+            if *o != expected
+                || session.role != Role::Service
+                || session.principal.is_none()
+                || o.budget_ms > 15000
+                || self.channel.files.get().and_then(Option::as_ref).is_none()
+                || (self.channel.identity.get().is_some() && !session.leases.ready())
+            {
+                return Err(Code::Forbidden);
+            }
+            let mut a = Admission::new(secret(), o.budget_ms);
+            a.limits = reign_service::file_limits();
+            return Ok(a);
+        }
         let business = o.operation == "instances.audit";
         if business && (self.channel.identity.get().is_none() || !session.leases.ready()) {
             return Err(Code::Forbidden);
         }
         let mut expected = reign_service::core(if business {
             "instances.audit"
+        } else if o.operation == "instances.ready" && self.channel.files.get().is_some() {
+            "instances.ready"
         } else {
             "instances.register"
         });
@@ -130,7 +153,31 @@ impl Host for RegistrationHost {
         Ok(a)
     }
     async fn dispatch(&self, call: Call, s: &mut Stream) -> route::Result<()> {
+        if call.open.operation == "instances.files" {
+            let binding = self
+                .channel
+                .files
+                .get()
+                .and_then(Option::as_ref)
+                .ok_or(Code::Forbidden)?;
+            return self
+                .app
+                .upgrade()
+                .ok_or(Code::Unavailable)?
+                .objects
+                .dispatch(binding, s)
+                .await;
+        }
         let buf = s.recv().await?.ok_or(Code::InvalidArgument)?;
+        if call.open.operation == "instances.ready" {
+            if buf.as_ref() != b"{}" || s.recv().await?.is_some() {
+                return Err(Code::InvalidArgument);
+            }
+            self.channel.prepared.set(()).map_err(|_| Code::Forbidden)?;
+            s.send(br#"{"ok":true}"#.to_vec()).await?;
+            self.channel.registered.notify_one();
+            return Ok(());
+        }
         if call.open.operation == "instances.audit" {
             if s.recv().await?.is_some() {
                 return Err(Code::InvalidArgument);
@@ -163,11 +210,8 @@ impl Host for RegistrationHost {
                 .cloned()
                 .ok_or(Code::Forbidden)?;
             let service = reg.service_id.clone();
-            app.db
-                .write(move |tx| {
-                    crate::audit::business(tx, &user, &service, &operation, &event)?;
-                    Ok(())
-                })
+            let mut conn = app.db.pool.acquire().await.map_err(|_| Code::Internal)?;
+            crate::audit::business(&mut conn, &user, &service, &operation, &event)
                 .await
                 .map_err(|_| Code::Internal)?;
             return s.send(br#"{"ok":true}"#.to_vec()).await;
@@ -182,6 +226,10 @@ impl Host for RegistrationHost {
             if req != pending.expected {
                 return Err(Code::Forbidden);
             }
+            self.channel
+                .files
+                .set(pending.files.clone())
+                .map_err(|_| Code::Forbidden)?;
             pending.generation
         };
         let reg = Registered {
@@ -197,7 +245,6 @@ impl Host for RegistrationHost {
         self.channel
             .epoch
             .store(reg.connection_epoch, std::sync::atomic::Ordering::Release);
-        self.channel.registered.notify_one();
         Ok(())
     }
 }

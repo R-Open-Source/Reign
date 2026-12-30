@@ -22,8 +22,8 @@ use axum::{
 };
 use maud::{Html, html};
 use reign_package::{Level, Logging};
-use rusqlite::{params, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
+use sqlx::{Postgres, QueryBuilder, Row};
 use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 const PAGE: usize = 50;
@@ -85,7 +85,7 @@ impl Filters {
             format!("{path}?{query}")
         }
     }
-    fn sql(&self, audit: bool, limit: usize) -> Result<(String, Vec<Value>)> {
+    fn sql(&self, audit: bool, limit: usize) -> Result<QueryBuilder<'_, Postgres>> {
         let bad = || Error::bad("请核对服务、级别、时间范围和查询条件。");
         let (from, to) = (minute(&self.from)?, minute(&self.to)?);
         if from.zip(to).is_some_and(|(a, b)| a > b)
@@ -107,56 +107,45 @@ impl Filters {
         {
             return Err(bad());
         }
-        let mut sql=if audit{
-            "SELECT id,created,service_id,result,source,actor,action,'',request_id,'',NULL,'','',target FROM audit_events WHERE 1"
-        }else{
-            "SELECT id,created,service_id,level,source,actor,operation,message,request_id,error_code,elapsed_ms,instance,release,'' FROM logs WHERE 1"
-        }.to_owned();
-        let mut args = Vec::new();
-        let mut exact = |test: &str, v: Value| {
-            sql.push_str(test);
-            args.push(v);
-        };
+        let mut sql = QueryBuilder::<Postgres>::new(if audit {
+            "SELECT id,created,service_id,result,source,actor,action,''::text,request_id,''::text,NULL::bigint,''::text,''::text,target FROM audit_events WHERE true"
+        } else {
+            "SELECT id,created,service_id,level,source,actor,operation,message,request_id,error_code,elapsed_ms,instance,release,''::text FROM logs WHERE true"
+        });
         if !self.service.is_empty() {
-            exact(" AND service_id=?", self.service.clone().into())
+            sql.push(" AND service_id=").push_bind(&self.service);
         }
         if !self.request.is_empty() {
-            exact(
-                " AND request_id<>'' AND request_id=?",
-                self.request.clone().into(),
-            )
+            sql.push(" AND request_id<>'' AND request_id=")
+                .push_bind(&self.request);
         }
         if !self.level.is_empty() {
-            exact(
-                if audit {
-                    " AND result=?"
-                } else {
-                    " AND level=?"
-                },
-                self.level.to_ascii_lowercase().into(),
-            )
+            sql.push(if audit { " AND result=" } else { " AND level=" })
+                .push_bind(self.level.to_ascii_lowercase());
         }
         if let Some(n) = from {
-            exact(" AND created>=?", n.into())
+            sql.push(" AND created>=").push_bind(n);
         }
         if let Some(n) = to {
-            exact(" AND created<?", (n + 60).into())
+            sql.push(" AND created<").push_bind(n + 60);
         }
         if let Some(n) = self.before {
-            exact(" AND id<?", n.into())
+            sql.push(" AND id<").push_bind(n);
         }
         if !self.q.is_empty() {
-            exact(
-                if audit {
-                    " AND instr(lower(action||' '||actor||' '||target||' '||request_id),lower(?))>0"
-                } else {
-                    " AND instr(lower(message||' '||operation||' '||actor||' '||error_code||' '||instance||' '||request_id),lower(?))>0"
-                },
-                self.q.clone().into(),
-            )
+            let fields = if audit {
+                "action||' '||actor||' '||target||' '||request_id"
+            } else {
+                "message||' '||operation||' '||actor||' '||error_code||' '||instance||' '||request_id"
+            };
+            sql.push(" AND strpos(lower(")
+                .push(fields)
+                .push("),lower(")
+                .push_bind(&self.q)
+                .push("))>0");
         }
-        exact(" ORDER BY id DESC LIMIT ?", (limit as i64).into());
-        Ok((sql, args))
+        sql.push(" ORDER BY id DESC LIMIT ").push_bind(limit as i64);
+        Ok(sql)
     }
 }
 
@@ -178,22 +167,22 @@ struct Entry {
     target: String,
 }
 impl Entry {
-    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+    fn read(row: &sqlx::postgres::PgRow) -> sqlx::Result<Self> {
         Ok(Self {
-            id: row.get(0)?,
-            created: row.get(1)?,
-            service_id: row.get(2)?,
-            level: row.get(3)?,
-            source: row.get(4)?,
-            actor: row.get(5)?,
-            operation: row.get(6)?,
-            message: row.get(7)?,
-            request_id: row.get(8)?,
-            error_code: row.get(9)?,
-            elapsed_ms: row.get(10)?,
-            instance: row.get(11)?,
-            release: row.get(12)?,
-            target: row.get(13)?,
+            id: row.try_get(0)?,
+            created: row.try_get(1)?,
+            service_id: row.try_get(2)?,
+            level: row.try_get(3)?,
+            source: row.try_get(4)?,
+            actor: row.try_get(5)?,
+            operation: row.try_get(6)?,
+            message: row.try_get(7)?,
+            request_id: row.try_get(8)?,
+            error_code: row.try_get(9)?,
+            elapsed_ms: row.try_get(10)?,
+            instance: row.try_get(11)?,
+            release: row.try_get(12)?,
+            target: row.try_get(13)?,
         })
     }
     fn render(&self, audit: bool) -> Html {
@@ -292,17 +281,28 @@ async fn change_policy(
     }
     let encoded = serde_json::to_string(&policy).map_err(anyhow::Error::from)?;
     let service = id.clone();
-    app.db.write(move|tx|{
-        session.check(tx)?;
-        let updated=if revision==0{
-            tx.execute("INSERT OR IGNORE INTO log_policies(service_id,revision,policy) VALUES(?,1,?)",params![service,encoded])?
-        }else{
-            tx.execute("UPDATE log_policies SET policy=?,revision=revision+1 WHERE service_id=? AND revision=?",params![encoded,service,revision])?
-        };
-        if updated!=1{return Err(Error::bad("日志策略已经变化，请刷新后重试。"))}
-        crate::audit::record(tx,&session.user.username,&service,"logs.policy","success",&encoded)?;
-        Ok(())
-    }).await?;
+    let mut tx = app.db.pool.begin().await?;
+    session.check(&mut tx).await?;
+    let updated = if revision == 0 {
+        sqlx::query("INSERT INTO log_policies(service_id,revision,policy) VALUES($1,1,$2) ON CONFLICT DO NOTHING")
+            .bind(&service).bind(&encoded).execute(&mut *tx).await?
+    } else {
+        sqlx::query("UPDATE log_policies SET policy=$1,revision=revision+1 WHERE service_id=$2 AND revision=$3")
+            .bind(&encoded).bind(&service).bind(revision).execute(&mut *tx).await?
+    };
+    if updated.rows_affected() != 1 {
+        return Err(Error::bad("日志策略已经变化，请刷新后重试。"));
+    }
+    crate::audit::record(
+        &mut tx,
+        &session.user.username,
+        &service,
+        "logs.policy",
+        "success",
+        &encoded,
+    )
+    .await?;
+    tx.commit().await?;
     app.logs.change(id.clone(), policy, revision + 1).await;
     Ok(Redirect::to(&format!("{LOGS}?service={id}&saved=true")))
 }
@@ -389,21 +389,16 @@ async fn history(
         return Err(Error::forbidden());
     }
     let limit = if export { MAX_EXPORT } else { PAGE };
-    let (sql, args) = f.sql(audit, limit + 1)?;
-    let db = if audit {
-        &app.audit_reader
-    } else {
-        &app.logs.db
-    };
-    let mut rows = db
-        .run(move |db| {
-            let mut st = db.prepare(&sql)?;
-            let items = st
-                .query_map(params_from_iter(args), Entry::read)?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok(items)
-        })
+    let raw = f
+        .sql(audit, limit + 1)?
+        .build()
+        .persistent(false)
+        .fetch_all(&app.db.pool)
         .await?;
+    let mut rows = raw
+        .iter()
+        .map(Entry::read)
+        .collect::<sqlx::Result<Vec<_>>>()?;
     let more = rows.len() > limit;
     rows.truncate(limit);
     let views = app.managed.views();
@@ -422,13 +417,18 @@ async fn history(
         } else {
             f.service.clone()
         };
-        app.db
-            .write(move |tx| {
-                admin.check(tx)?;
-                crate::audit::record(tx, &admin.user.username, &service, action, "success", "")?;
-                Ok(())
-            })
-            .await?;
+        let mut tx = app.db.pool.begin().await?;
+        admin.check(&mut tx).await?;
+        crate::audit::record(
+            &mut tx,
+            &admin.user.username,
+            &service,
+            action,
+            "success",
+            "",
+        )
+        .await?;
+        tx.commit().await?;
         let entries: Vec<_> = rows.iter().map(|row| row.export(audit)).collect();
         let (data, mime, disposition) = if diagnostic {
             let components:Vec<_>=views.iter().filter_map(|(id,v)|{
