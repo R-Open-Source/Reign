@@ -10,7 +10,8 @@ use crate::{
     manager::{Record, resources, store},
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+pub mod legacy;
+use crate::{auth::secret, objects::Objects, postgres};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -43,16 +44,10 @@ fn open_lock(dir: &Path, name: &str) -> Result<File> {
 }
 
 /// All mutating commands share the volume lock. Only one supervisor may run.
-/// Offline operations acquire it exclusively before opening or creating SQLite.
+/// Maintenance takes it exclusively before connecting to PostgreSQL.
 pub fn lock(cfg: &Config, offline: bool, serve: bool) -> Result<Vec<File>> {
-    let dir = parent(&cfg.database);
+    let dir = &cfg.state_dir;
     directory(dir)?;
-    ensure!(
-        cfg.database
-            .file_name()
-            .is_some_and(|n| n != "managed" && n != ".reign.lock" && n != ".reign-serve.lock"),
-        "数据库文件名与内部目录冲突"
-    );
     let volume = open_lock(dir, ".reign.lock")?;
     if offline {
         volume.try_lock()
@@ -71,32 +66,29 @@ pub fn lock(cfg: &Config, offline: bool, serve: bool) -> Result<Vec<File>> {
     Ok(locks)
 }
 
-fn sidecars(path: &Path) -> Result<Vec<PathBuf>> {
-    let file = path.file_name().context("数据库路径无效")?;
-    Ok(["", "-wal", "-shm", "-journal"]
-        .iter()
-        .map(|s| {
-            let mut name = file.to_owned();
-            name.push(s);
-            path.with_file_name(name)
-        })
-        .collect())
-}
-pub fn check_volume(cfg: &Config) -> Result<()> {
-    let existing = cfg.database.try_exists()?;
-    for path in sidecars(&cfg.database)? {
+pub async fn fresh(cfg: &Config, db: &Db) -> Result<()> {
+    ensure!(
+        db.empty().await?,
+        "目标 PostgreSQL 数据库已存在数据，拒绝覆盖"
+    );
+    for entry in fs::read_dir(&cfg.state_dir)? {
+        let e = entry?;
         ensure!(
-            !path.is_symlink() && (!path.try_exists()? || (existing && path.is_file())),
-            "数据库或其日志文件无效"
+            e.file_type()?.is_file()
+                && matches!(
+                    e.file_name().to_str(),
+                    Some(".keep" | ".gitkeep" | ".reign.lock" | ".reign-serve.lock")
+                ),
+            "需要全新的 Reign 状态卷。旧版数据须用离线迁移工具导出"
         );
     }
-    ensure!(
-        existing || (!cfg.data_dir().try_exists()? && !cfg.data_dir().is_symlink()),
-        "已存在服务数据但缺少账号库，拒绝初始化"
-    );
     Ok(())
 }
-
+pub fn mark_volume(cfg: &Config, volume: &str) -> Result<()> {
+    store::write_file(&cfg.state_dir.join("volume.id"), volume.as_bytes(), 0o600)?;
+    File::open(&cfg.state_dir)?.sync_all()?;
+    Ok(())
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
@@ -105,289 +97,372 @@ struct Metadata {
     created: i64,
     issuer: String,
     platform: String,
+    records: Vec<Record>,
 }
-fn regular(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let attr = path.symlink_metadata()?;
-    ensure!(attr.is_file() && attr.len() <= limit, "备份文件无效");
-    Ok(fs::read(path)?)
+fn regular(file: &Path, limit: u64) -> Result<Vec<u8>> {
+    let attr = file.symlink_metadata()?;
+    ensure!(attr.is_file() && attr.len() <= limit, "备份文件不符合要求");
+    Ok(fs::read(file)?)
 }
-fn connection(path: &Path, writable: bool) -> Result<Connection> {
-    ensure!(path.symlink_metadata()?.is_file(), "缺少账号库");
-    let flags = if writable {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-    } else {
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-    };
-    let db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-    db.execute_batch("PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON;")?;
-    Ok(db)
-}
-fn check_db(cfg: &Config, db: &Connection) -> Result<()> {
-    ensure!(
-        db.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))? == "ok",
-        "账号库完整性检查失败"
-    );
-    ensure!(
-        !db.prepare("PRAGMA foreign_key_check")?.exists([])?,
-        "账号库外键检查失败"
-    );
-    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(version == 3, "备份中账号库版本不受支持");
-    ensure!(
-        db.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| r
-            .get::<_, bool>(0))?,
-        "未初始化的账号库"
-    );
-    let bound: Option<String> = db
-        .query_row("SELECT issuer FROM server_identity WHERE id=1", [], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    ensure!(
-        bound.as_ref().is_none_or(|s| s == &cfg.issuer),
-        "备份与当前 issuer 不一致"
-    );
-    Ok(())
-}
-fn validate_payload(cfg: &Config, payload: &Path, preparing: bool) -> Result<()> {
-    let meta: Metadata = serde_json::from_slice(&regular(&payload.join("metadata.json"), 16384)?)?;
-    ensure!(
-        meta.format == 1 && meta.issuer == cfg.issuer,
-        "备份格式或 issuer 不匹配"
-    );
-    let db = connection(&payload.join("reign.sqlite3"), false)?;
-    check_db(cfg, &db)?;
-    let root = payload.join("managed");
-    resources::directory(&root, false)?;
-    let mut st = db.prepare("SELECT service_id,record FROM installed")?;
-    let mut rows = st.query([])?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let record: Record = serde_json::from_str(&row.get::<_, String>(1)?)?;
-        ensure!(record.active.id() == id, "服务标识不匹配");
-        let data = store::data_path(&root, &record)?;
-        resources::directory(&data, false)?;
-        if record.installed {
+async fn records(db: &Db) -> Result<Vec<Record>> {
+    let raw: Vec<(String, String)> =
+        sqlx::query_as("SELECT service_id,record FROM installed ORDER BY service_id")
+            .fetch_all(&db.pool)
+            .await?;
+    raw.into_iter()
+        .map(|(id, json)| {
+            let r: Record = serde_json::from_str(&json)?;
             ensure!(
-                meta.platform == reign_package::platform(),
-                "已安装原生组件的快照需在同平台恢复"
+                r.active.id() == id
+                    && reign_package::valid_id(&id)
+                    && store::safe_data_id(&r.data_id),
+                "服务数据引用无效"
             );
-            for desc in std::iter::once(&record.active).chain(record.previous.as_ref()) {
-                store::check_package(&root, desc, &cfg.publishers)?;
-            }
-        }
-        if let Some(version) = record.active.manifest.schema() {
-            // Recover a pending WAL in the staged copy only. Existing archives
-            // must verify successfully without writing a single byte.
-            if preparing {
-                resources::check_schema(&data, version)?;
-            }
-            resources::check_archived_schema(&data, version)?;
-        }
-        if record.active.manifest.file_policy().files {
-            resources::directory(&data.join("files"), false)?;
-        }
-        if !record.settings.is_empty() {
-            let key = resources::Key::existing(&root)?;
-            key.resolve(&record.active.manifest, &record.settings)?;
+            Ok(r)
+        })
+        .collect()
+}
+fn check_record(cfg: &Config, managed: &Path, r: &Record, platform: &str) -> Result<()> {
+    let data = store::data_path(managed, r)?;
+    resources::directory(&data, false)?;
+    if r.installed {
+        ensure!(
+            r.active.manifest.manifest_version == 3 && platform == reign_package::platform(),
+            "原生服务需要匹配的平台和 v3 签名包"
+        );
+        for desc in std::iter::once(&r.active).chain(r.previous.as_ref()) {
+            store::check_package(managed, desc, &cfg.publishers)?;
         }
     }
-    let mut st = db.prepare("SELECT service_id,id FROM service_backups")?;
-    let mut rows = st.query([])?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let key: String = row.get(1)?;
-        ensure!(
-            reign_package::valid_id(&id) && store::safe_data_id(&key),
-            "备份引用无效"
-        );
-        resources::directory(&root.join("backups").join(id).join(key), false)?;
-        ensure!(root.join("settings.key").is_file(), "缺少配置密钥");
+    if !r.settings.is_empty() {
+        resources::Key::existing(managed)?.resolve(&r.active.manifest, &r.settings)?;
     }
     Ok(())
 }
-fn check_destination(path: &Path) -> Result<()> {
+pub async fn backup(cfg: &Config, db: &Db, storage: &str, output: &Path) -> Result<()> {
     ensure!(
-        !path.try_exists()? && !path.is_symlink(),
+        !output.try_exists()? && !output.is_symlink(),
         "目标已存在，拒绝覆盖"
     );
-    Ok(())
-}
-
-pub fn backup(cfg: &Config, output: &Path) -> Result<()> {
-    check_volume(cfg)?;
-    check_destination(output)?;
-    let output_dir = parent(output)
-        .canonicalize()
-        .context("请先创建备份的父目录")?;
-    let volume = parent(&cfg.database).canonicalize()?;
-    ensure!(!output_dir.starts_with(&volume), "请选择数据卷外的备份目录");
-    let live = connection(&volume.join(cfg.database.file_name().unwrap()), false)?;
-    let source_version: i64 = live.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!((1..=3).contains(&source_version), "账号库版本不兼容");
-    let tmp = tempfile::Builder::new()
-        .prefix(".reign-backup-")
-        .tempdir_in(&output_dir)?;
-    let payload = tmp.path().join("payload");
+    let dir = parent(output).canonicalize()?;
+    ensure!(
+        !dir.starts_with(cfg.state_dir.canonicalize()?),
+        "请选择状态卷之外的备份目录"
+    );
+    let temp = tempfile::Builder::new()
+        .prefix(".reign-export-")
+        .tempdir_in(&dir)?;
+    let payload = temp.path().join("payload");
     directory(&payload)?;
-    let core = payload.join("reign.sqlite3");
-    live.backup(rusqlite::MAIN_DB, &core, rusqlite::backup::NO_PROGRESS)?;
-    drop(live);
-    {
-        let mut snapshot = connection(&core, true)?;
-        snapshot.execute_batch("PRAGMA journal_mode=DELETE;PRAGMA synchronous=FULL;")?;
-        // Upgrade only the backup copy when archiving an older installation.
-        Db::migrate(&mut snapshot)?;
-        check_db(cfg, &snapshot)?;
+    let managed = payload.join("managed");
+    store::prepare(&managed)?;
+    let root = cfg.data_dir();
+    let items = records(db).await?;
+    let objects = Objects::load(db, storage, &root)?;
+    let databases = payload.join("databases");
+    let blobs = payload.join("objects");
+    directory(&databases)?;
+    directory(&blobs)?;
+    if root.try_exists()? {
+        resources::directory(&root, false)?;
+        let key = resources::Key::existing(&root)?;
+        store::write_file(
+            &managed.join("settings.key"),
+            &regular(&root.join("settings.key"), 32)?,
+            0o600,
+        )?;
+        for r in &items {
+            check_record(cfg, &root, r, &reign_package::platform())?;
+            directory(&store::data_path(&managed, r)?)?;
+            if r.installed {
+                for d in std::iter::once(&r.active).chain(r.previous.as_ref()) {
+                    let dest = managed.join("packages").join(&d.digest);
+                    directory(&dest)?;
+                    let bytes = regular(
+                        &root.join("packages").join(&d.digest).join("bundle.reign"),
+                        reign_package::MAX_PACKAGE as u64,
+                    )?;
+                    store::write_file(&dest.join("bundle.reign"), &bytes, 0o600)?;
+                }
+            }
+            if r.active.manifest.manifest_version == 3
+                && let Some(version) = r.active.manifest.schema()
+            {
+                let addr = postgres::database_url(db, &key, r).await?;
+                postgres::verify(&addr, version).await?;
+                postgres::dump(
+                    &addr,
+                    &databases.join(format!("{}.pgdump", r.data_id)),
+                    false,
+                )
+                .await?;
+            }
+        }
+        let backup_path = root.join("backups");
+        if backup_path.try_exists()? {
+            store::snapshot(&backup_path, &managed.join("backups"))?;
+        }
+    } else {
+        ensure!(items.is_empty(), "状态卷缺少组件数据");
     }
-    File::open(&core)?.sync_all()?;
-    let src = volume.join("managed");
-    let dst = payload.join("managed");
-    directory(&dst)?;
-    if src.try_exists()? || src.is_symlink() {
-        resources::directory(&src, false)?;
-        for name in ["services", "backups"] {
-            let path = src.join(name);
-            if path.try_exists()? || path.is_symlink() {
-                store::snapshot(&path, &dst.join(name), false)?
-            }
-        }
-        // The executable cache is rebuilt from the verified package on start.
-        // Never archive an unreferenced candidate left behind by a crash.
-        let db = connection(&core, false)?;
-        let mut stmt = db.prepare("SELECT record FROM installed")?;
-        let packages = dst.join("packages");
-        directory(&packages)?;
-        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-            let record: Record = serde_json::from_str(&row?)?;
-            if !record.installed {
-                continue;
-            }
-            resources::directory(&src.join("packages"), false)?;
-            for desc in std::iter::once(&record.active).chain(record.previous.as_ref()) {
-                ensure!(
-                    desc.digest.len() == 64 && desc.digest.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "服务包标识无效"
-                );
-                let item = src.join("packages").join(&desc.digest);
-                resources::directory(&item, false)?;
-                let target = packages.join(&desc.digest);
-                directory(&target)?;
-                let signed = regular(
-                    &item.join("bundle.reign"),
-                    reign_package::MAX_PACKAGE as u64,
-                )?;
-                store::write_file(&target.join("bundle.reign"), &signed, 0o600)?;
-                File::open(target)?.sync_all()?;
-            }
-        }
-        File::open(packages)?.sync_all()?;
-        let key = src.join("settings.key");
-        if key.try_exists()? || key.is_symlink() {
-            resources::Key::existing(&src)?;
-            store::write_file(&dst.join("settings.key"), &regular(&key, 32)?, 0o600)?;
-        }
-    }
-    File::open(&dst)?.sync_all()?;
+    postgres::dump(&db.url, &payload.join("reign.pgdump"), true).await?;
+    objects.archive_files(&blobs, false).await?;
     let meta = Metadata {
-        format: 1,
+        format: 2,
         reign: env!("CARGO_PKG_VERSION").into(),
-        issuer: cfg.issuer.clone(),
         created: chrono::Utc::now().timestamp(),
+        issuer: cfg.issuer.clone(),
         platform: reign_package::platform(),
+        records: items,
     };
     store::write_file(
         &payload.join("metadata.json"),
-        &serde_json::to_vec_pretty(&meta)?,
+        &serde_json::to_vec(&meta)?,
         0o600,
     )?;
-    File::open(&payload)?.sync_all()?;
-    validate_payload(cfg, &payload, true)?;
-    let (digest, total) = store::tree_digest(&payload)?;
-    store::write_file(&tmp.path().join("SHA256"), digest.as_bytes(), 0o600)?;
-    File::open(tmp.path())?.sync_all()?;
-    check_destination(output)?;
-    fs::rename(tmp.path(), output)?;
-    File::open(output_dir)?.sync_all()?;
-    if source_version == 3 {
-        let db = connection(&volume.join(cfg.database.file_name().unwrap()), true)?;
-        audit::record(&db, "cli", "reign", "volume.backup", "success", &digest)?;
+    for folder in [&databases, &blobs, &managed, &payload] {
+        File::open(folder)?.sync_all()?;
     }
-    println!("离线备份已创建（{total} 字节，SHA-256 {digest}）。请保护其中的身份与配置密钥。");
+    let (digest, total) = store::tree_digest(&payload)?;
+    store::write_file(&temp.path().join("SHA256"), digest.as_bytes(), 0o600)?;
+    File::open(temp.path())?.sync_all()?;
+    ensure!(
+        !output.try_exists()? && !output.is_symlink(),
+        "备份目录冲突"
+    );
+    fs::rename(temp.path(), output)?;
+    File::open(dir)?.sync_all()?;
+    audit::record(
+        &mut *db.pool.acquire().await?,
+        "cli",
+        "reign",
+        "volume.backup",
+        "success",
+        &digest,
+    )
+    .await?;
+    println!("离线备份已创建（{total} 字节，SHA-256 {digest}），请妥善保管。");
     Ok(())
 }
 
-fn checksum(input: &Path) -> Result<String> {
+pub fn validate(input: &Path) -> Result<String> {
     resources::directory(input, false)?;
-    let s = String::from_utf8(regular(&input.join("SHA256"), 64)?)?;
-    ensure!(
-        s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()),
-        "无效的备份摘要"
-    );
-    Ok(s)
-}
-fn validate(cfg: &Config, payload: &Path, digest: &str) -> Result<u64> {
-    let (actual, total) = store::tree_digest(payload)?;
-    ensure!(actual == digest, "备份校验失败，文件已损坏或缺失");
-    validate_payload(cfg, payload, false)?;
-    Ok(total)
+    let expected = String::from_utf8(regular(&input.join("SHA256"), 64)?)?;
+    let (actual, _) = store::tree_digest(&input.join("payload"))?;
+    ensure!(expected == actual, "备份校验失败，文件可能损坏或缺失");
+    Ok(expected)
 }
 pub fn verify(cfg: &Config, input: &Path) -> Result<()> {
-    let digest = checksum(input)?;
-    let total = validate(cfg, &input.canonicalize()?.join("payload"), &digest)?;
-    println!("离线备份校验通过（{total} 字节，SHA-256 {digest}）");
+    let digest = validate(input)?;
+    let payload = input.join("payload");
+    let meta: Metadata =
+        serde_json::from_slice(&regular(&payload.join("metadata.json"), 64 << 20)?)?;
+    ensure!(
+        meta.format == 2 && meta.issuer == cfg.issuer,
+        "归档版本或账号来源不匹配"
+    );
+    let managed = payload.join("managed");
+    resources::directory(&managed, false)?;
+    let check = |dump: &Path| -> Result<()> {
+        use std::io::Read;
+        let mut head = [0; 5];
+        File::open(dump)?.read_exact(&mut head)?;
+        ensure!(&head == b"PGDMP", "PostgreSQL 归档不完整");
+        Ok(())
+    };
+    check(&payload.join("reign.pgdump"))?;
+    for r in &meta.records {
+        check_record(cfg, &managed, r, &meta.platform)?;
+        if r.active.manifest.manifest_version == 3 && r.active.manifest.schema().is_some() {
+            check(
+                &payload
+                    .join("databases")
+                    .join(format!("{}.pgdump", r.data_id)),
+            )?;
+        }
+    }
+    println!("备份完整性校验通过（SHA-256 {digest}）");
     Ok(())
 }
 
-pub fn restore(cfg: &Config, input: &Path) -> Result<()> {
-    for p in sidecars(&cfg.database)? {
-        check_destination(&p)?
+/// Always import to a temporary controller database. A failing object upload
+/// or invalid product migration must not leave a half-restored live database.
+struct Stage {
+    temp: tempfile::TempDir,
+    db: Db,
+    name: String,
+    volume: String,
+    storage: String,
+    root: PathBuf,
+    created: Vec<(String, String, String)>,
+}
+impl Stage {
+    async fn new(cfg: &Config, target: &Db) -> Result<Self> {
+        fresh(cfg, target).await?;
+        target.secure().await?;
+        let name = format!(
+            "rgstage_{}",
+            &reign_package::hash(secret().as_bytes())[..24]
+        );
+        let mut addr = crate::db::validate_url(&target.url)?;
+        addr.set_path(&name);
+        let temp = tempfile::Builder::new()
+            .prefix(".reign-import-")
+            .tempdir_in(&cfg.state_dir)?;
+        let root = temp.path().join("managed");
+        store::prepare(&root)?;
+        sqlx::query(&format!("CREATE DATABASE {name} TEMPLATE template0"))
+            .execute(&target.pool)
+            .await?;
+        let conn = async {
+            let db = Db::connect_to(addr.as_str()).await?;
+            db.secure().await?;
+            Ok::<_, anyhow::Error>(db)
+        }
+        .await;
+        let db = match conn {
+            Ok(db) => db,
+            Err(e) => {
+                sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+                    .execute(&target.pool)
+                    .await?;
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            temp,
+            db,
+            name,
+            volume: secret(),
+            storage: secret(),
+            root,
+            created: vec![],
+        })
     }
-    check_destination(&cfg.data_dir())?;
-    let digest = checksum(input)?;
-    let source = input.canonicalize()?.join("payload");
-    let dest = parent(&cfg.database).canonicalize()?;
-    ensure!(!dest.starts_with(&source), "不能恢复到备份目录中");
-    let stage = tempfile::Builder::new()
-        .prefix(".reign-restore-")
-        .tempdir_in(&dest)?;
-    let payload = stage.path().join("payload");
-    store::snapshot(&source, &payload, false)?;
-    // Verify the bytes we are actually about to publish, not just the input.
-    validate(cfg, &payload, &digest)?;
-    let core = payload.join("reign.sqlite3");
-    let managed = payload.join("managed");
-    {
-        let mut db = connection(&core, true)?;
-        let tx = db.transaction()?;
-        // A time-travel restore must not re-enable a revoked login or device.
-        tx.execute_batch(
-            "DELETE FROM pending; DELETE FROM sessions; DELETE FROM codes;
-            DELETE FROM devices; DELETE FROM grants; DELETE FROM portals;",
-        )?;
-        audit::record(&tx, "cli", "reign", "volume.restore", "success", &digest)?;
-        tx.commit()?;
-        check_db(cfg, &db)?;
-        let mut stmt = db.prepare("SELECT record FROM installed")?;
-        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-            let r: Record = serde_json::from_str(&row?)?;
-            if let Some(version) = r.active.manifest.schema() {
-                resources::check_schema(&store::data_path(&managed, &r)?, version)?;
+    async fn publish(&self, cfg: &Config, target: &Db) -> Result<()> {
+        let file = self.temp.path().join("verified.pgdump");
+        postgres::dump(&self.db.url, &file, false).await?;
+        ensure!(
+            target.empty().await? && !cfg.data_dir().try_exists()? && !cfg.data_dir().is_symlink(),
+            "目标卷或 PostgreSQL 数据库已被使用"
+        );
+        fs::rename(&self.root, cfg.data_dir())?;
+        let result = async {
+            mark_volume(cfg, &self.volume)?;
+            postgres::restore(&target.url, &file).await?;
+            Ok(())
+        }
+        .await;
+        if result.is_err() && target.empty().await? {
+            let _ = fs::remove_file(cfg.state_dir.join("volume.id"));
+            fs::rename(cfg.data_dir(), &self.root)?;
+        }
+        result
+    }
+    async fn finish(self, target: &Db, result: Result<()>) -> Result<()> {
+        if result.is_err() && target.empty().await.unwrap_or(false) {
+            // Never derive the cleanup set from a restored catalog. Only this
+            // operation's newly generated names are eligible for retirement.
+            for (id, data, name) in &self.created {
+                if postgres::retire(&self.db, id, data, Some(name))
+                    .await
+                    .is_err()
+                {
+                    eprintln!("无法清理临时业务库 {name}，请核对实例归属");
+                }
+            }
+            if let Ok(storage) = Objects::load(&self.db, &self.storage, &self.root) {
+                let _ = sqlx::query("DELETE FROM service_files")
+                    .execute(&self.db.pool)
+                    .await;
+                let _ = storage.gc(true).await;
             }
         }
+        self.db.pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
+            .execute(&target.pool)
+            .await?;
+        result
     }
-    File::open(&core)?.sync_all()?;
-    for p in sidecars(&cfg.database)? {
-        check_destination(&p)?
+}
+
+pub async fn restore(cfg: &Config, db: &Db, input: &Path) -> Result<()> {
+    let source = input.canonicalize()?;
+    ensure!(
+        !cfg.state_dir.canonicalize()?.starts_with(&source),
+        "不能覆盖备份目录"
+    );
+    verify(cfg, input)?;
+    let digest = validate(input)?;
+    let payload = source.join("payload");
+    let mut stage = Stage::new(cfg, db).await?;
+    let result = async {
+        postgres::restore(&stage.db.url, &payload.join("reign.pgdump")).await?;
+        let pool = &stage.db.pool;
+        let format = sqlx::query_scalar::<_, i32>("SELECT format FROM reign_state WHERE id=1")
+            .fetch_one(pool)
+            .await?;
+        ensure!(format == crate::db::SCHEMA, "数据库格式不受支持");
+        let contains_credentials =
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM service_databases)")
+                .fetch_one(pool)
+                .await?;
+        ensure!(!contains_credentials, "备份包含失效的数据库身份");
+        sqlx::raw_sql(
+            "DELETE FROM pending;
+             DELETE FROM sessions;
+             DELETE FROM grants;
+             DELETE FROM codes;
+             DELETE FROM devices;
+             DELETE FROM portals;
+             DELETE FROM service_blobs b WHERE pending OR NOT EXISTS(
+               SELECT FROM service_files f WHERE f.blob_id=b.id
+             );",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query("UPDATE reign_state SET volume_id=$1,storage_id=$2 WHERE id=1")
+            .bind(&stage.volume)
+            .bind(&stage.storage)
+            .execute(pool)
+            .await?;
+        store::snapshot(&payload.join("managed"), &stage.root)?;
+        let objects = Objects::load(&stage.db, &stage.storage, &stage.root)?;
+        objects
+            .archive_files(&payload.join("objects"), true)
+            .await?;
+        let key = resources::Key::load(&stage.root)?;
+        for r in records(&stage.db).await? {
+            check_record(cfg, &stage.root, &r, &reign_package::platform())?;
+            if r.active.manifest.manifest_version == 3
+                && let Some(version) = r.active.manifest.schema()
+            {
+                let name = postgres::new_name();
+                stage
+                    .created
+                    .push((r.active.id().to_owned(), r.data_id.clone(), name.clone()));
+                let addr = postgres::create(&stage.db, &key, &r, &name).await?;
+                let file = payload
+                    .join("databases")
+                    .join(format!("{}.pgdump", r.data_id));
+                postgres::restore(&addr, &file).await?;
+                postgres::verify(&addr, version).await?;
+            }
+        }
+        audit::record(
+            &mut *pool.acquire().await?,
+            "cli",
+            "reign",
+            "volume.restore",
+            "success",
+            &digest,
+        )
+        .await?;
+        ensure!(validate(input)? == digest, "恢复期间备份发生变化");
+        stage.publish(cfg, db).await
     }
-    check_destination(&cfg.data_dir())?;
-    fs::rename(&managed, cfg.data_dir())?;
-    File::open(&dest)?.sync_all()?;
-    if let Err(err) = fs::rename(&core, &cfg.database) {
-        let _ = fs::rename(cfg.data_dir(), &managed);
-        return Err(err.into());
-    }
-    File::open(dest)?.sync_all()?;
-    println!("已恢复到新数据卷。旧会话、授权和入口已撤销，请重新创建管理入口。");
+    .await;
+    stage.finish(db, result).await?;
+    println!("已恢复至新卷和独立 PostgreSQL 数据库。旧登录与入口失效，请重新创建管理入口。");
     Ok(())
 }

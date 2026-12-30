@@ -1,6 +1,6 @@
 mod authorize;
 mod device;
-mod token;
+pub(crate) mod token;
 
 use crate::{
     App, Shared,
@@ -34,7 +34,7 @@ pub fn router() -> Router<Shared> {
 }
 
 impl App {
-    fn oauth_client(&self, id: &str) -> Result<Client> {
+    pub(crate) fn oauth_client(&self, id: &str) -> Result<Client> {
         self.client(id).ok_or(Error::OAuth("invalid_client"))
     }
 
@@ -49,7 +49,11 @@ impl App {
         scopes
     }
 
-    fn validate_scope(&self, client: &Client, requested: Option<&str>) -> Result<String> {
+    pub(crate) fn validate_scope(
+        &self,
+        client: &Client,
+        requested: Option<&str>,
+    ) -> Result<String> {
         let available = self.available_scopes();
         let mut scopes = BTreeSet::new();
         for scope in requested.unwrap_or("profile").split(' ') {

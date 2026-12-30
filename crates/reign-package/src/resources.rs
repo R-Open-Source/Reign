@@ -19,6 +19,8 @@ pub enum Storage {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilePolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
     #[serde(default)]
     pub files: bool,
     #[serde(default)]
@@ -160,7 +162,12 @@ impl Manifest {
     pub fn file_policy(&self) -> FilePolicy {
         match &self.storage {
             Storage::Managed(v) => v.clone(),
-            Storage::Legacy(_) => FilePolicy::default(),
+            // v1 accepted per-space files. Only the offline importer can load its
+            // record, and a v3 candidate must retain its storage.
+            Storage::Legacy(_) => FilePolicy {
+                files: self.manifest_version == 1,
+                ..Default::default()
+            },
         }
     }
     pub fn schema(&self) -> Option<u32> {
@@ -174,21 +181,18 @@ impl Manifest {
     }
     pub(crate) fn validate_resources(&self) -> Result<()> {
         match (&self.storage, self.manifest_version) {
-            (Storage::Legacy(s), 1) => {
+            (Storage::Managed(f), 3) => {
                 ensure!(
-                    matches!(s.as_str(), "none" | "service")
-                        && self.database.is_none()
-                        && self.logging.is_none()
-                        && self.audit.is_none()
-                        && self.config.is_empty(),
-                    "v1 不支持资源声明"
+                    self.min_reign >= semver::Version::parse("0.5.0-pre.1")?,
+                    "v3 要求 Reign 0.5.0-pre.1 或更新版本"
                 );
-                return Ok(());
-            }
-            (Storage::Managed(f), 2) => {
                 ensure!(
-                    self.min_reign >= semver::Version::parse("0.4.0-pre.1")?,
-                    "v2 要求 Reign 0.4.0-pre.1 或更新版本"
+                    if f.files {
+                        f.backend.as_deref() == Some("s3")
+                    } else {
+                        f.backend.is_none()
+                    },
+                    "持久文件必须声明 backend = \"s3\""
                 );
                 for (enabled, lim) in [(f.files, f.max_size_mb), (f.cache, f.cache_max_mb)] {
                     ensure!(
@@ -209,8 +213,8 @@ impl Manifest {
         );
         if let Some(db) = &self.database {
             ensure!(
-                db.engine == "sqlite" && (1..=i32::MAX as u32).contains(&db.schema_version),
-                "仅支持带正整数结构版本的 SQLite 数据库"
+                db.engine == "postgresql" && (1..=i32::MAX as u32).contains(&db.schema_version),
+                "仅支持带正整数结构版本的 PostgreSQL 数据库"
             );
         }
         ensure!(
@@ -285,7 +289,7 @@ mod tests {
         m.database = None;
         m.config.clear();
         m.audit = None;
-        m.validate_resources()?;
+        assert!(m.validate_resources().is_err());
         let encoded = serde_json::to_string(&m)?;
         assert!(encoded.contains(r#""storage":"service""#));
         assert!(!encoded.contains("database"));
@@ -296,9 +300,10 @@ mod tests {
     #[test]
     fn signed_limits_and_types_are_strict() {
         for (old, new) in [
-            ("0.4.0-pre.1", "0.3.0-pre.1"),
+            ("0.5.0-pre.1", "0.4.0-pre.1"),
             ("schema_version = 1", "schema_version = 0"),
-            ("engine = \"sqlite\"", "engine = \"other\""),
+            ("engine = \"postgresql\"", "engine = \"sqlite\""),
+            ("backend = \"s3\"", "backend = \"local\""),
             ("[storage]", "[storage]\nroot = \"/host\""),
             ("files = true", "files = false"),
             ("max_size_mb = 32", "max_size_mb = 0"),

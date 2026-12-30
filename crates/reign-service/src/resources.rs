@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
 
-//! The resource contract is present only for manifest v2. A legacy service
-//! receives its unchanged bootstrap and can keep using data_dir.
-use crate::{Bootstrap, CallContext, Connection, FileStore, core};
+//! Resources for managed service manifest v3.
+use crate::{Bootstrap, Cache, CallContext, Connection, FileStore, core};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
     io::{self, Write},
-    path::PathBuf,
     sync::{Arc, OnceLock, Weak},
 };
 use zeroize::Zeroize;
@@ -18,12 +16,12 @@ use zeroize::Zeroize;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DatabaseInfo {
-    pub path: PathBuf,
+    pub url: String,
     pub schema_version: u32,
 }
 
-/// Source format of an upgrade or restore. The bootstrap data_dir points to
-/// the private staged copy only. Migrate non-SQLite data before serve().
+/// Source format of an upgrade or restore. Import legacy rows and check
+/// S3 references in serve_with_init before reporting readiness.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreviousData {
@@ -39,12 +37,17 @@ pub struct Resources {
     pub data_version: u32,
     pub previous: Option<PreviousData>,
     pub database: Option<DatabaseInfo>,
-    pub files: Option<FileStore>,
-    pub cache: Option<FileStore>,
+    pub files: bool,
+    pub cache: Option<Cache>,
     pub config: BTreeMap<String, Value>,
     pub audit_enabled: bool,
     #[serde(skip)]
     pub(crate) channel: Arc<OnceLock<Weak<Connection>>>,
+}
+impl Drop for DatabaseInfo {
+    fn drop(&mut self) {
+        self.url.zeroize();
+    }
 }
 impl Drop for Resources {
     fn drop(&mut self) {
@@ -59,7 +62,7 @@ impl Bootstrap {
     pub fn resources(&self) -> Result<&Resources> {
         self.resources
             .as_ref()
-            .context("service requires a v2 manifest and a compatible Reign host")
+            .context("service requires a v3 manifest and a compatible Reign host")
     }
     pub fn config<T: DeserializeOwned>(&self) -> Result<T> {
         // A serde failure message can contain a secret. Never print the offending input.
@@ -67,25 +70,24 @@ impl Bootstrap {
             .map_err(|_| anyhow::anyhow!("service configuration does not match its declared type"))
     }
     pub fn files(&self) -> Result<FileStore> {
-        self.resources()?
-            .files
-            .clone()
-            .context("persistent files not declared")
+        let r = self.resources()?;
+        ensure!(r.files, "S3 storage not declared");
+        Ok(FileStore(r.channel.clone()))
     }
-    pub fn cache(&self) -> Result<FileStore> {
+    pub fn cache(&self) -> Result<Cache> {
         self.resources()?
             .cache
             .clone()
             .context("cache not declared")
     }
-    #[cfg(feature = "sqlite")]
-    pub async fn database(&self, migrations: &[crate::Migration]) -> Result<crate::ServiceDb> {
+    #[cfg(feature = "postgres")]
+    pub async fn database(&self, migrations: &[&str]) -> Result<crate::ServiceDb> {
         let spec = self
             .resources()?
             .database
-            .clone()
-            .context("SQLite database not declared")?;
-        crate::ServiceDb::migrate(spec, migrations).await
+            .as_ref()
+            .context("PostgreSQL not declared")?;
+        crate::database::open(spec, migrations).await
     }
     pub fn audit(&self) -> Result<Audit> {
         let resources = self.resources()?;

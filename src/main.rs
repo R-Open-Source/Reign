@@ -12,9 +12,11 @@ mod journal;
 mod manager;
 mod modules;
 mod oauth;
+mod objects;
+mod postgres;
 mod web;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use auth::{Limits, password_hash, secret, valid_username};
 use axum::{
     Json, Router,
@@ -32,7 +34,7 @@ use config::Config;
 use db::Db;
 use error::Error;
 use modules::Registry;
-use rusqlite::params;
+
 use serde_json::json;
 use std::{
     io::{self, IsTerminal},
@@ -88,6 +90,19 @@ enum Action {
         #[arg(long)]
         input: PathBuf,
     },
+    /// 导入离线迁移工具导出的旧实例，需要全新的数据库和卷
+    ImportLegacy {
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// 显示原生登录的服务器证书指纹，不含任何密钥
+    RouteInfo {
+        /// 提供给局域网客户端的实际地址，例如 192.168.1.10:8788
+        #[arg(long)]
+        address: Option<std::net::SocketAddr>,
+    },
+    /// 测试私有 S3 桶的写入、回读和删除
+    StorageCheck,
     /// 检查配置和所有模块，不打开数据库
     Check,
     /// 检查运行中的 HTTP 服务和数据库
@@ -99,7 +114,7 @@ enum Action {
 struct App {
     managed: manager::Manager,
     logs: journal::Journal,
-    audit_reader: Db,
+    objects: objects::Objects,
     gateway: gateway::Gateway,
     shutdown: route::CancellationToken,
     cfg: Config,
@@ -110,6 +125,7 @@ struct App {
     password_slots: Arc<Semaphore>,
     module_slots: Arc<Semaphore>,
     portal_upload: Semaphore,
+    native_slots: Arc<Semaphore>,
     reload_slot: Semaphore,
 }
 type Shared = Arc<App>;
@@ -181,90 +197,109 @@ async fn main() -> Result<()> {
     if let Action::VerifyBackup { input } = &args.action {
         return archive::verify(&cfg, input);
     }
-    let _locks = archive::lock(
-        &cfg,
-        matches!(args.action, Action::Backup { .. } | Action::Restore { .. }),
-        matches!(args.action, Action::Serve),
-    )?;
+    let exclusive = matches!(
+        args.action,
+        Action::Backup { .. }
+            | Action::Restore { .. }
+            | Action::ImportLegacy { .. }
+            | Action::Init { .. }
+    );
+    let serving = matches!(args.action, Action::Serve);
+    let _locks = archive::lock(&cfg, exclusive, serving)?;
+    let db = Db::connect().await?;
+    let guard = db.guard(exclusive, serving).await?;
     match &args.action {
-        Action::Backup { output } => return archive::backup(&cfg, output),
-        Action::Restore { input } => return archive::restore(&cfg, input),
-        _ => {}
-    }
-    archive::check_volume(&cfg)?;
-    let db = Db::open(&cfg.database)?;
-    let initialized = db
-        .run(|conn| {
-            Ok(
-                conn.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| {
-                    r.get::<_, bool>(0)
-                })?,
-            )
-        })
-        .await
-        .map_err(cli_error)?;
-    match args.action {
-        Action::Init { .. } if initialized => bail!("已初始化，请登录管理已有用户"),
-        Action::Init { ref username } | Action::ResetPassword { ref username } => {
+        Action::Init { username } => {
             ensure!(
                 valid_username(username),
                 "用户名需为 3 至 48 位英文字母、数字、点、横线或下划线"
             );
+            archive::fresh(&cfg, &db).await?;
             let hash = password_hash(&read_password()?).map_err(cli_error)?;
-            let name = username.clone();
-            let init = matches!(args.action, Action::Init { .. });
-            db.write(move |tx| {
-                let count = if init {
-                    tx.execute(
-                        "INSERT INTO users(id,username,display_name,password_hash,admin) SELECT
-             ?1,?2,?2,?3,1 WHERE NOT EXISTS(SELECT 1 FROM users)",
-                        params![secret(), name, hash],
-                    )?
-                } else {
-                    tx.execute(
-                        "UPDATE users SET password_hash=?1 WHERE username=?2",
-                        params![hash, name],
-                    )?
-                };
-                if count == 0 {
-                    return Err(Error::bad("已初始化或指定的用户不存在。"));
-                }
-                audit::record(
-                    tx,
-                    "cli",
-                    "reign",
-                    if init {
-                        "account.init"
-                    } else {
-                        "account.reset"
-                    },
-                    "success",
-                    &name,
-                )?;
-                Ok(())
-            })
-            .await
-            .map_err(cli_error)?;
+            db.secure().await?;
+            let volume = secret();
+            let mut tx = db.pool.begin().await?;
+            Db::initialize(&mut tx, &volume, &secret()).await?;
+            sqlx::query("INSERT INTO users(id,username,display_name,password_hash,admin) VALUES($1,$2,$2,$3,true)")
+                 .bind(secret()).bind(username).bind(hash).execute(&mut *tx).await?;
+            audit::record(&mut tx, "cli", "reign", "account.init", "success", username).await?;
+            archive::mark_volume(&cfg, &volume)?;
+            tx.commit().await?;
             println!("账号 {username} 已更新");
+            return Ok(());
+        }
+        Action::Restore { input } => return archive::restore(&cfg, &db, input).await,
+        Action::ImportLegacy { input } => return archive::legacy::import(&cfg, &db, input).await,
+        _ => {}
+    }
+    let storage = db.check_volume(&cfg).await?;
+    match args.action {
+        Action::Backup { output } => archive::backup(&cfg, &db, &storage, &output).await,
+        Action::ResetPassword { username } => {
+            ensure!(valid_username(&username), "无效用户名");
+            let hash = password_hash(&read_password()?).map_err(cli_error)?;
+            let mut tx = db.pool.begin().await?;
+            let result =
+                sqlx::query("UPDATE users SET password_hash=$1 WHERE lower(username)=lower($2)")
+                    .bind(hash)
+                    .bind(&username)
+                    .execute(&mut *tx)
+                    .await?;
+            ensure!(result.rows_affected() == 1, "指定的用户不存在。");
+            audit::record(
+                &mut tx,
+                "cli",
+                "reign",
+                "account.reset",
+                "success",
+                &username,
+            )
+            .await?;
+            tx.commit().await?;
+            println!("账号 {username} 已更新");
+            Ok(())
+        }
+        Action::StorageCheck => {
+            objects::Objects::load(&db, &storage, &cfg.data_dir())?
+                .check()
+                .await?;
+            println!("S3 写入、读取和删除均正常");
+            Ok(())
+        }
+        Action::RouteInfo { address } => {
+            let pin = gateway::fingerprint(&cfg, &db).await?;
+            let endpoint = if let Some(address) = address {
+                ensure!(
+                    address.port() != 0
+                        && !address.ip().is_unspecified()
+                        && !address.ip().is_multicast(),
+                    "无效的 Route 连接地址"
+                );
+                address.to_string()
+            } else {
+                let name = cfg.server_name();
+                let host = if name.contains(':') {
+                    format!("[{name}]")
+                } else {
+                    name
+                };
+                format!("{host}:{}", cfg.route_port.unwrap_or(cfg.route_bind.port()))
+            };
+            println!("route://{endpoint}\nSHA-256 {pin}");
             Ok(())
         }
         Action::PortalCreate {
             name,
             address,
             management,
-        } => {
-            ensure!(initialized, "请先创建首位管理员");
-            gateway::portal::create(&cfg, &db, name, address, management).await
-        }
+        } => gateway::portal::create(&cfg, &db, name, address, management).await,
         Action::PortalRevoke { name } => gateway::portal::revoke(&db, name).await,
         Action::PortalList => gateway::portal::list(&db).await,
-        Action::Serve => {
-            ensure!(initialized, "请先运行 reign init 创建首位管理员");
-            serve(cfg, db).await
-        }
+        Action::Serve => serve(cfg, db, storage, guard).await,
         Action::Check
         | Action::Health
-        | Action::Backup { .. }
+        | Action::Init { .. }
+        | Action::ImportLegacy { .. }
         | Action::Restore { .. }
         | Action::VerifyBackup { .. } => unreachable!(),
     }
@@ -280,7 +315,7 @@ fn account_router(state: Shared) -> Router {
         .with_state(state)
 }
 
-async fn serve(cfg: Config, db: Db) -> Result<()> {
+async fn serve(cfg: Config, db: Db, storage: String, mut guard: sqlx::PgConnection) -> Result<()> {
     let modules = modules::load(&cfg.module_dir)?;
     let listener = TcpListener::bind(cfg.bind).await?;
     let managed = manager::Manager::load(&cfg, &db).await?;
@@ -289,10 +324,12 @@ async fn serve(cfg: Config, db: Db) -> Result<()> {
         "受管服务与 Wasm 模块 ID 冲突"
     );
     let (gateway, public, private) = gateway::Gateway::bind(&cfg, &db).await?;
-    let logs = journal::Journal::open(&managed.root, &db, &managed.views()).await?;
+    let objects = objects::Objects::load(&db, &storage, &managed.root)?;
+    objects.gc(true).await?;
+    let logs = journal::Journal::open(&db, &managed.views()).await?;
     logs.send(journal::Origin::host().line("host", reign_package::Level::Info, "Reign 已启动"));
     let state = Arc::new(App {
-        audit_reader: Db::reader(&cfg.database)?,
+        objects,
         logs,
         managed,
         gateway,
@@ -305,17 +342,37 @@ async fn serve(cfg: Config, db: Db) -> Result<()> {
         password_slots: Arc::new(Semaphore::new(4)),
         module_slots: Arc::new(Semaphore::new(8)),
         portal_upload: Semaphore::new(1),
+        native_slots: Arc::new(Semaphore::new(64)),
         reload_slot: Semaphore::new(1),
+    });
+    let stop_on_lock_loss = state.shutdown.clone();
+    tokio::spawn(async move {
+        use sqlx::Connection;
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(5), guard.ping()).await,
+                Ok(Ok(()))
+            ) {
+                eprintln!("PostgreSQL 实例锁连接已丢失，正在停服");
+                stop_on_lock_loss.cancel();
+                break;
+            }
+        }
     });
     let router = account_router(state.clone());
     tokio::spawn(gateway::listen(state.clone(), public, false));
     tokio::spawn(gateway::listen(state.clone(), private, true));
     let supervisor = tokio::spawn(manager::Manager::supervise(state.clone()));
     let db = state.db.clone();
+    let objects = state.objects.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(300));
         loop {
             tick.tick().await;
+            if objects.gc(false).await.is_err() {
+                eprintln!("S3 待回收对象清理失败");
+            }
             if let Err(e) = db.cleanup().await {
                 eprintln!("清理过期记录失败 {}", cli_error(e));
             }
@@ -366,12 +423,7 @@ async fn shutdown() {
 }
 
 async fn health(State(app): State<Shared>) -> error::Result<Json<serde_json::Value>> {
-    app.db
-        .run(|c| {
-            c.query_row("SELECT 1", [], |_| Ok(()))?;
-            Ok(())
-        })
-        .await?;
+    sqlx::query("SELECT 1").execute(&app.db.pool).await?;
     if !app.gateway.healthy() {
         return Err(Error::Api(
             StatusCode::SERVICE_UNAVAILABLE,

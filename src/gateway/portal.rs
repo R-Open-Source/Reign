@@ -21,7 +21,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use reign_portal::{ENDPOINTS, Endpoint, Input, Output, Profile};
 use route::{Admission, Call, Code, Open, Principal, SessionInfo, Stream};
-use rusqlite::{OptionalExtension, params};
+
 use std::{io::IsTerminal, net::SocketAddr, sync::Arc};
 use tower::ServiceExt;
 
@@ -54,68 +54,50 @@ pub async fn create(
     };
     profile.config(false)?;
     let hash = digest(&profile.key);
-    db.write(move |tx| {
-        let added = tx.execute(
-            "INSERT OR IGNORE INTO portals(name,secret_hash,management) VALUES(?1,?2,?3)",
-            params![name, hash, management],
-        )?;
-        if added != 1 {
-            return Err(crate::error::Error::bad("同名入口已存在。"));
-        }
-        crate::audit::record(
-            tx,
-            "cli",
-            "reign",
-            if management {
-                "portal.create.management"
-            } else {
-                "portal.create"
-            },
-            "success",
-            &name,
-        )?;
-        Ok(())
-    })
-    .await
-    .map_err(crate::cli_error)?;
+    let mut tx = db.pool.begin().await?;
+    let added = sqlx::query(
+        "INSERT INTO portals(name,secret_hash,management) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+    )
+    .bind(&name)
+    .bind(hash)
+    .bind(management)
+    .execute(&mut *tx)
+    .await?;
+    ensure!(added.rows_affected() == 1, "同名入口已存在。");
+    crate::audit::record(
+        &mut tx,
+        "cli",
+        "reign",
+        if management {
+            "portal.create.management"
+        } else {
+            "portal.create"
+        },
+        "success",
+        &name,
+    )
+    .await?;
+    tx.commit().await?;
     serde_json::to_writer(std::io::stdout().lock(), &profile)?;
     Ok(())
 }
 
 pub async fn revoke(db: &Db, name: String) -> Result<()> {
-    let n = db
-        .write(move |tx| {
-            let n = tx.execute("DELETE FROM portals WHERE name=?1", [&name])?;
-            if n == 1 {
-                crate::audit::record(tx, "cli", "reign", "portal.revoke", "success", &name)?;
-            }
-            Ok(n)
-        })
-        .await
-        .map_err(crate::cli_error)?;
-    ensure!(n == 1, "找不到该入口");
+    let mut tx = db.pool.begin().await?;
+    let result = sqlx::query("DELETE FROM portals WHERE name=$1")
+        .bind(&name)
+        .execute(&mut *tx)
+        .await?;
+    ensure!(result.rows_affected() == 1, "找不到该入口");
+    crate::audit::record(&mut tx, "cli", "reign", "portal.revoke", "success", &name).await?;
+    tx.commit().await?;
     println!("已撤销入口");
     Ok(())
 }
 
 pub async fn list(db: &Db) -> Result<()> {
-    let rows = db
-        .run(|db| {
-            let mut stmt = db.prepare(
-                "SELECT name,management,datetime(created,'unixepoch') FROM portals ORDER BY name",
-            )?;
-            Ok(stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, bool>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?)
-        })
-        .await
-        .map_err(crate::cli_error)?;
+    let rows:Vec<(String,bool,String)>=sqlx::query_as("SELECT name,management,to_char(to_timestamp(created) AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') FROM portals ORDER BY name")
+         .fetch_all(&db.pool).await?;
     for (name, management, created) in rows {
         println!(
             "{name}  {}  {created} UTC",
@@ -130,18 +112,12 @@ pub async fn list(db: &Db) -> Result<()> {
 }
 
 pub async fn privilege(db: &Db, hash: String) -> Option<bool> {
-    db.run(move |db| {
-        Ok(db
-            .query_row(
-                "SELECT management FROM portals WHERE secret_hash=?1",
-                [hash],
-                |r| r.get(0),
-            )
-            .optional()?)
-    })
-    .await
-    .ok()
-    .flatten()
+    sqlx::query_scalar("SELECT management FROM portals WHERE secret_hash=$1")
+        .bind(hash)
+        .fetch_optional(&db.pool)
+        .await
+        .ok()
+        .flatten()
 }
 
 pub struct Access {

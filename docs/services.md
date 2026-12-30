@@ -1,8 +1,8 @@
-# 在 Reign 0.4 中发布一个软件的服务端
+# 在 Reign 0.5 中发布一个软件的服务端
 
 软件团队在自己的仓库维护 `server/`、业务消息、迁移和测试。交付物是每个目标平台一份签名的 `.reign` 服务包。管理员第一次批准时，Reign 一并登记服务、操作和公开 OAuth 客户端。后续版本继续在服务中心更新。
 
-**新服务使用[统一接入规范 v2](integration.md)。** 本文补充操作约束、签名打包和发布步骤。旧版服务的 v1 引导和工作目录保持兼容。
+**新服务使用[统一接入规范 v3](integration.md)。** 本文补充操作约束、签名打包和发布步骤。v1/v2 必须先完成离线数据迁移，再安装改造后的 v3 包。
 
 ## 最小可运行项目
 
@@ -11,7 +11,7 @@
 | 文件 | 职责 |
 | --- | --- |
 | [service.toml](../examples/relay-lab/service.toml) | 产品归属、版本、数据格式、授权范围、每个 Route 操作的模式和配额 |
-| [clients.toml](../examples/relay-lab/clients.toml) | 公开客户端 ID、名称、准确回调地址、是否支持设备码、最大权限集合 |
+| [clients.toml](../examples/relay-lab/clients.toml) | 公开客户端 ID、名称、内置 Route 登录、可选回调地址和设备码、最大权限集合 |
 | [src/main.rs](../examples/relay-lab/src/main.rs) | 读取引导信息、处理反向调用、按个人空间分区 |
 | [reign-service](../crates/reign-service/src/lib.rs) | 内部 Route 连接、一次性实例身份、双向 TLS、实例注册、健康探测、租约与受管资源 |
 | [reign-client](../crates/reign-client/src/lib.rs) | 应用端登录、可信入口发现和 Route 认证 |
@@ -29,9 +29,9 @@ SDK 重新导出 `reign_service::route`，服务端可从这里引用 `Host`、`
 
 ## 清单约束
 
-- 新服务填写 `manifest_version = 2`、`min_reign = "0.4.0-pre.1"`、`kind = "service"`、`route_major = 1`。软件独立选择非零 `api_major`。使用语义化版本填写 `release` 和 `min_reign`，提供可显示的 `name`。
+- 新服务填写 `manifest_version = 3`、`min_reign = "0.5.0-pre.1"`、`kind = "service"`、`route_major = 1`。软件独立选择非零 `api_major`。使用语义化版本填写 `release` 和 `min_reign`，提供可显示的 `name`。
 - `app_id` 表示产品，`service_id` 表示它的服务。ID 使用 1 至 64 个小写字母、数字或短横线，首尾不能是短横线。服务名和应用名保留 `core`、`route`、`reign`。操作名用点分隔相同规则的片段，最多 128 字节。
-- 当前支持 `isolation = "personal"`，v2 必须使用 `[storage]` 表，可选 `[database]`、`[logging]`、`[audit]` 和 `[config.*]`。旧 v1 的 `storage` 只接受 `"none"` 或 `"service"`。数据格式 `data_version` 从 1 起。若新版本能从旧格式迁移，用 `migrate_from = [1]` 之类的清单明确声明。迁移逻辑由服务实现。
+- 当前支持 `isolation = "personal"`，v3 必须使用 `[storage]` 表，可选 `[database]`、`[logging]`、`[audit]` 和 `[config.*]`。数据库引擎只能使用 `postgresql`，持久文件只能使用 `s3`。数据格式 `data_version` 从 1 起。若新版本能从旧格式迁移，用 `migrate_from = [1]` 之类的清单明确声明。迁移逻辑由服务实现。
 - `capabilities` 声明 1 至 64 个局部 ID 和用户可读的 label。每个操作引用本服务的完整权限，例如 `relay-lab:read`。每包声明 1 至 32 个公开客户端。其权限只能选用本服务的能力、`profile` 和 `offline_access`。客户端 ID 在停用、卸载及版本更替后继续保留归属。
 - 每个服务包含 1 至 128 个操作。编解码可选 `json`、`cbor`、`bytes`。保护策略可选 `transport` 或 `end_to_end`。调用建立预算 `deadline_ms` 为 1 至 60000 毫秒。
 
@@ -44,9 +44,9 @@ SDK 重新导出 `reign_service::route`，服务端可从这里引用 `Host`、`
 
 ## 服务启动与调用
 
-1. Reign 校验包签名、程序平台、摘要、兼容版本和所属产品，直接执行固定入口。容器里没有 shell，也不运行安装脚本。v2 的工作目录是临时目录。仅在 SDK 分配的资源中持久化，禁止依赖管理员环境变量或额外监听端口。
-2. 进程只读一次 `Bootstrap::read()`。通过 `bootstrap.database(...)`、`files()`、`cache()`、`config()`、`audit()` 初始化声明的资源。旧版数据迁移在 `bootstrap.data_dir` 副本内完成。失败时在注册前退出。绝对路径会在版本切换时改变，业务数据应使用相对位置。
-3. 运行 `bootstrap.serve(Arc::new(handler)).await`。服务通过回环 Route 拨入 Reign，使用一次性实例证书，完成 `core / 1 / instances.register`。首个有效租约和健康探测通过才会发布路由。实例每 5 秒续租，15 秒失效。连接断开后退出，交由 Reign 重新启动。
+1. Reign 校验包签名、程序平台、摘要、兼容版本和所属产品，直接执行固定入口。容器里没有 shell，也不运行安装脚本。v3 的工作目录是临时目录。仅在 SDK 分配的资源中持久化，禁止依赖管理员环境变量或额外监听端口。
+2. 进程只读一次 `Bootstrap::read()`。通过 `bootstrap.database(...)`、`files()`、`cache()`、`config()`、`audit()` 初始化声明的资源。SQL 结构迁移使用 SDK 传入的独立 PostgreSQL 业务库，所有表按个人空间隔离。
+3. 运行 `bootstrap.serve(Arc::new(handler)).await`。需要在启动时读取 S3 或转换旧行时使用 `serve_with_init`。服务通过回环 Route 和一次性实例证书完成 `instances.register`，SDK 建立租约、执行初始化、发送 `instances.ready`。首个有效租约、健康探测和 PostgreSQL 版本检查通过才会发布路由。实例每 5 秒续租，15 秒失效。连接断开后退出，交由 Reign 重新启动。
 4. 在 `Host::authorize` 核验本产品的操作、模式、保护和权限。用 `CallContext::from_open(open)?` 获取可信上下文。在 `dispatch` 或专用密文处理器中完成资源归属、设备权限、序号和业务约束检查。不要信任载荷内自报的用户或空间 ID。
 5. 只将已核验的 `issuer + sub + space_id` 作为用户分区依据。可读取 `client_id`、`app_id`、本次 `scope`、`request_id`、`session_id`、`grant_id`、`generation` 及 `connection_epoch`。这些引用不能作为新凭据使用。软件服务不会收到用户密码、访问令牌或刷新令牌。
 6. 处理长任务时监听 `call.cancelled`，在写入前重新检查业务授权和资源版本。网关每 3 秒核验长流权限，单次租约最多 12 秒，受访问令牌期限约束。用户授权撤销会影响对应流。不要记录设备私钥、密钥、令牌、授权码或业务正文。
@@ -92,7 +92,7 @@ tool=./target/release/reign-pack
 
 - **安装**。核对名称、版本、发布者、摘要、授权范围和回调地址，确认后启动。预览只属于创建它的管理员会话，10 分钟后过期。后台任务在执行和提交时复查管理员状态。
 - **更新**。可等待活动调用结束，也可以主动断开本服务的调用后立即切换。等待时可以取消。涉及客户端、能力或操作变化时撤销原授权，用户重新确认权限。更新不会自动扩大原授权。
-- **失败恢复**。停止旧进程后在候选副本中启动，SQLite 独立复制，SDK 只读文件按需使用硬链接。注册和探测成功后才提交活动版本和数据指针。提交失败时尝试恢复旧程序与原数据。中断留下的非活动副本依据数据库记录回收。
-- **回滚**。上一个已验证版本与当前版本的清单版本、业务数据格式、SQLite 结构和持久文件声明相同时可回滚。使用当前数据的副本，保留升级后产生的写入。跨数据版本可使用现有程序向前迁移旧恢复点，操作前详读[恢复影响](recovery.md)。
+- **失败恢复**。停止旧进程后在候选副本中启动，通过 pg_dump 与 pg_restore 克隆隔离业务库，S3 不可变对象只复制引用。注册和探测成功后才提交活动版本和数据指针。提交失败时尝试恢复旧程序与原数据。中断留下的非活动副本依据数据库记录回收。
+- **回滚**。上一个已验证版本与当前版本的清单版本、业务数据格式、PostgreSQL 结构和持久文件声明相同时可回滚。使用当前数据的副本，保留升级后产生的写入。跨数据版本可使用现有程序向前迁移旧恢复点，操作前详读[恢复影响](recovery.md)。
 - **停用和卸载**。停用时断开服务并撤销相应授权。先停用，再卸载，默认保留业务数据和发布者归属。重装时必须通过发布者、版本与数据兼容性检查。
 - **进程恢复**。异常退出后退避重启，连续 5 次失败暂停自动恢复。持续健康 60 秒后重置失败计数。账号服务继续运行。管理页展示最近 15 条操作，数据库保留最近 1000 条。

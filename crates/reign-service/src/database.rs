@@ -1,129 +1,79 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
 
-//! Managed SQLite databases. The host chooses the file, the service owns its schema.
+//! PostgreSQL is provisioned per service generation. Migrations, schema
+//! checksums and the new version commit together on the candidate database.
 use crate::DatabaseInfo;
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
-use std::{path::Path, sync::Arc, time::Duration};
-use tokio::sync::Mutex;
+use sqlx::{
+    ConnectOptions,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
+use std::time::Duration;
 
-/// The first entry upgrades schema 0 to 1, the second 1 to 2, and so on.
-/// Only modify this database through the supplied transaction.
-pub type Migration = fn(&Transaction<'_>) -> anyhow::Result<()>;
+pub type ServiceDb = sqlx::PgPool;
 
-#[derive(Clone)]
-pub struct ServiceDb(Arc<Mutex<Connection>>);
-
-fn connect(path: &Path) -> Result<Connection> {
+pub(crate) async fn open(info: &DatabaseInfo, migrations: &[&str]) -> Result<ServiceDb> {
     ensure!(
-        path.symlink_metadata()?.is_file(),
-        "managed database is missing or not a regular file"
+        info.schema_version > 0 && migrations.len() == info.schema_version as usize,
+        "provide one migration for each version of the signed PostgreSQL schema"
     );
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    db.busy_timeout(Duration::from_secs(5))?;
-    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
-    Ok(db)
-}
-fn open(info: DatabaseInfo, migrations: &[Migration]) -> Result<Connection> {
-    let target = info.schema_version as usize;
-    ensure!(
-        target > 0 && target == migrations.len(),
-        "migration list must match signed database.schema_version"
-    );
-    let mut db = connect(&info.path)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? as usize;
-    ensure!(version <= target, "database downgrade refused");
-    for (index, change) in migrations.iter().enumerate().skip(version) {
-        change(&tx).with_context(|| format!("migration to schema {} failed", index + 1))?;
-        ensure!(!tx.is_autocommit(), "migration closed its transaction");
-        tx.pragma_update(None, "user_version", (index + 1) as i64)?;
-    }
-    if version != target {
-        ensure!(
-            !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
-            "foreign key check failed"
-        );
-    }
-    tx.commit()?;
-    Ok(db)
-}
-impl ServiceDb {
-    pub(crate) async fn migrate(info: DatabaseInfo, migrations: &[Migration]) -> Result<Self> {
-        let migrations = migrations.to_vec();
-        let conn = tokio::task::spawn_blocking(move || open(info, &migrations)).await??;
-        Ok(Self(Arc::new(Mutex::new(conn))))
-    }
-    /// Serialize work on a blocking worker. Never retain a connection across an await.
-    pub async fn run<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let mut guard = self.0.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || f(&mut guard)).await?
-    }
-    pub async fn transaction<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        self.run(move |db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let v = f(&tx)?;
-            tx.commit()?;
-            Ok(v)
-        })
+    let options = info
+        .url
+        .parse::<PgConnectOptions>()
+        .map_err(|_| anyhow::anyhow!("invalid managed PostgreSQL configuration"))?
+        .application_name("reign-service")
+        .disable_statement_logging();
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_with(options)
         .await
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn first(tx: &Transaction<'_>) -> Result<()> {
-        tx.execute("CREATE TABLE things(n INTEGER)", [])?;
-        Ok(())
-    }
-    fn bad(tx: &Transaction<'_>) -> Result<()> {
-        tx.execute("INSERT INTO things VALUES (1)", [])?;
-        anyhow::bail!("abort")
-    }
-    #[tokio::test]
-    async fn schema_and_business_writes_are_atomic() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().canonicalize()?.join("app.sqlite3");
-        drop(Connection::open(&path)?);
-        let mut spec = DatabaseInfo {
-            path: path.clone(),
-            schema_version: 2,
-        };
-        assert!(open(spec.clone(), &[first, bad]).is_err());
-        let db = connect(&path)?;
-        assert_eq!(
-            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            0
-        );
-        assert!(!db.table_exists(None, "things")?);
-        spec.schema_version = 1;
-        let conn = ServiceDb::migrate(spec.clone(), &[first]).await?;
-        conn.transaction(|tx| {
-            tx.execute("INSERT INTO things VALUES (4)", [])?;
-            Ok(())
-        })
+        .context("opening managed PostgreSQL database")?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(1883691,3)")
+        .execute(&mut *tx)
         .await?;
-        assert!(conn.transaction(bad).await.is_err());
-        assert_eq!(
-            conn.run(|c| Ok(c.query_row("SELECT sum(n) FROM things", [], |r| r.get::<_, i64>(0))?))
-                .await?,
-            4
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS public.reign_migrations(
+          version INTEGER PRIMARY KEY CHECK(version>0), checksum TEXT NOT NULL)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let applied: Vec<(i32, String)> =
+        sqlx::query_as("SELECT version,checksum FROM public.reign_migrations ORDER BY version")
+            .fetch_all(&mut *tx)
+            .await?;
+    ensure!(
+        applied.len() <= migrations.len(),
+        "database downgrade refused"
+    );
+    for (n, sql) in migrations.iter().enumerate() {
+        let version = (n + 1) as i32;
+        let digest = format!(
+            "{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(sql.as_bytes())
         );
-        assert!(open(spec.clone(), &[]).is_err());
-        db.pragma_update(None, "user_version", 2)?;
-        assert!(open(spec, &[first]).is_err());
-        Ok(())
+        if let Some((stored, hash)) = applied.get(n) {
+            ensure!(
+                *stored == version && *hash == digest,
+                "previously applied migration {version} changed"
+            );
+            continue;
+        }
+        ensure!(!sql.trim().is_empty(), "empty migration {version}");
+        // sqlx::raw_sql accepts a multi-statement migration. The product must
+        // not issue transaction-control or cross-database commands here.
+        sqlx::raw_sql(sql)
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("migration {version} failed"))?;
+        sqlx::query("INSERT INTO public.reign_migrations(version,checksum) VALUES($1,$2)")
+            .bind(version)
+            .bind(digest)
+            .execute(&mut *tx)
+            .await?;
     }
+    tx.commit().await?;
+    Ok(pool)
 }

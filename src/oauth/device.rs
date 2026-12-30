@@ -11,7 +11,7 @@ use axum::{
     http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
-use rusqlite::{OptionalExtension, params};
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -54,16 +54,16 @@ pub(super) async fn issue(
     let user_code = user_code();
     let hash = digest(&code);
     let user_hash = digest(&normalized(&user_code));
-    app.db
-        .write(move |tx| {
-            tx.execute(
-                "INSERT INTO devices(hash,user_code_hash,client_id,scope,expires)
-             VALUES(?1,?2,?3,?4,unixepoch()+600)",
-                params![hash, user_hash, form.client_id, scope],
-            )?;
-            Ok(())
-        })
-        .await?;
+    sqlx::query(
+        "INSERT INTO devices(hash,user_code_hash,client_id,scope,expires)
+        VALUES($1,$2,$3,$4,floor(extract(epoch FROM now()))::bigint+600)",
+    )
+    .bind(hash)
+    .bind(user_hash)
+    .bind(form.client_id)
+    .bind(scope)
+    .execute(&app.db.pool)
+    .await?;
     let uri = format!("{}/device", app.cfg.issuer);
     Ok(Json(json!({
         "device_code":code,"user_code":user_code,"verification_uri":uri,
@@ -102,19 +102,9 @@ pub(super) async fn page(
         return Ok(web::device_input(Some("请输入设备上显示的 8 位授权码。")).into_response());
     }
     let hash = digest(&code);
-    let record = app
-        .db
-        .run(move |db| {
-            Ok(db
-                .query_row(
-                    "SELECT client_id,scope FROM devices WHERE user_code_hash=?1 AND
-             expires>unixepoch() AND user_id IS NULL AND NOT denied",
-                    [hash],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                )
-                .optional()?)
-        })
-        .await?;
+    let record:Option<(String,String)>=sqlx::query_as("SELECT client_id,scope FROM devices
+        WHERE user_code_hash=$1 AND expires>EXTRACT(EPOCH FROM now()) AND user_id IS NULL AND NOT denied")
+        .bind(hash).fetch_optional(&app.db.pool).await?;
     let Some((id, scope)) = record else {
         return Ok(web::device_input(Some("授权码无效或已过期，请重新申请。")).into_response());
     };
@@ -144,29 +134,22 @@ pub(super) async fn decide(
             "操作频繁，请稍后再试。",
         ));
     }
-    app.db
-        .write(move |tx| {
-            session.check(tx)?;
-            let client: String = tx
-                .query_row(
-                    "UPDATE devices SET user_id=?1,denied=?2 WHERE user_code_hash=?3 AND
-             expires>unixepoch() AND user_id IS NULL AND NOT denied RETURNING client_id",
-                    params![session.user.id, !allow, digest(&normalized(&form.ticket))],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .ok_or_else(|| Error::bad("授权码无效、已使用或已过期。"))?;
-            crate::audit::record(
-                tx,
-                &session.user.username,
-                "reign",
-                "oauth.device",
-                if allow { "success" } else { "denied" },
-                &client,
-            )?;
-            Ok(())
-        })
-        .await?;
+    let mut tx = app.db.pool.begin().await?;
+    session.check(&mut tx).await?;
+    let client:String=sqlx::query_scalar("UPDATE devices SET user_id=$1,denied=$2 WHERE user_code_hash=$3
+        AND expires>EXTRACT(EPOCH FROM now()) AND user_id IS NULL AND NOT denied RETURNING client_id")
+        .bind(&session.user.id).bind(!allow).bind(digest(&normalized(&form.ticket))).fetch_optional(&mut *tx).await?
+        .ok_or_else(||Error::bad("授权码无效、已使用或已过期。"))?;
+    crate::audit::record(
+        &mut tx,
+        &session.user.username,
+        "reign",
+        "oauth.device",
+        if allow { "success" } else { "denied" },
+        &client,
+    )
+    .await?;
+    tx.commit().await?;
     Ok(if allow {
         web::message("设备已获授权", "回到发起登录的设备即可继续。")
     } else {

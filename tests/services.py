@@ -6,10 +6,10 @@ import http.client
 import http.server
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -18,6 +18,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
+import pg
 import portal
 from e2e import ROOT, ROUTE, Browser, Inputs
 
@@ -63,6 +64,17 @@ def bundles(out, target, program):
                 else "schema_version = 1",
             )
         )
+        if version == "1.0.0":
+            manifest_path = staging / "service.toml"
+            manifest_path.write_text(
+                manifest_path.read_text().replace(
+                    "max_size_mb = 32", "max_size_mb = 10"
+                )
+            )
+            with (staging / "service.toml").open("a") as manifest:
+                manifest.write(
+                    '\n[config.storage_probe]\nkind="boolean"\nlabel="启动存储联调检查"\ndefault=true\n'
+                )
         command("check", "--dir", staging)
         command(
             "pack",
@@ -157,7 +169,7 @@ def finish_echo(proc, next_token=""):
     return json.loads(proc.stdout.read().strip().splitlines()[-1])
 
 
-def run(origin, password, out, local_catalog=False):
+def run(origin, password, out, local_catalog=False, lab=None):
     admin, member = Browser(origin), Browser(origin)
     csrf = admin.login("admin", password)
     username = "member-" + secrets.token_hex(4)
@@ -247,7 +259,40 @@ def run(origin, password, out, local_catalog=False):
         admin.route(("core", "services.list"), token=token)["services"][0]["service_id"]
         == ID
     )
-    data = {"number": 72, "name": "中文数据"}
+    compressible = {"number": 72, "name": "A" * 16000}
+    assert admin.route(PUT, compressible, token=token)["value"] == compressible
+    assert admin.route(GET, token=token, tcp=True)["value"] == compressible
+    assert "自动压缩节省" in admin.call("/admin/data?service=" + ID)
+    if lab:
+        row = lab.query(
+            "SELECT b.logical_bytes,b.stored_bytes,b.codec FROM service_files f JOIN service_blobs b ON b.id=f.blob_id WHERE f.service_id='relay-lab'"
+        )
+        raw, stored, codec = row.split("|")
+        assert codec == "zstd" and int(raw) > 16000 and int(stored) < int(raw) // 10, (
+            row
+        )
+        print(f"S3 zstd {raw} -> {stored} bytes, verified through Route", flush=True)
+        role = lab.query(
+            "SELECT name FROM service_databases WHERE service_id='relay-lab' AND ready"
+        )
+        assert re.fullmatch("rg_[0-9a-f]{40}", role)
+        assert (
+            lab.query(
+                f"SELECT rolcreatedb OR rolcreaterole OR rolsuper OR has_database_privilege(rolname,current_database(),'CONNECT') FROM pg_roles WHERE rolname='{role}'"
+            )
+            == "f"
+        )
+        assert (
+            lab.query(
+                f"SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname='{role}'"
+            )
+            == role
+        )
+        print(
+            "Dedicated service database, restricted role and controller isolation OK",
+            flush=True,
+        )
+    data = {"number": 72, "name": "中文数据", "note": "timeline" * 140}
     a = admin.route(PUT, data, token=token)
     assert a["value"] == data and a["release"] == "1.0.0"
     assert admin.route(GET, token=token, tcp=True) == a
@@ -367,7 +412,7 @@ def resources(admin, csrf):
     token = admin.tokens(SCOPE, CLIENT)["access_token"]
     data = "/admin/data?service=" + ID
     page = admin.call(data)
-    assert "SQLite · 结构 2" in page and "迁移前" in page
+    assert "PostgreSQL · 结构 2" in page and "迁移前" in page
     assert "恢复时迁移" in page
     legacy = Inputs(page).values["backup"]
     admin.call(
@@ -521,7 +566,7 @@ def resources(admin, csrf):
     )
 
 
-def damaged_service(folder, origin, password):
+def damaged_service(folder, origin, password, lab):
     admin = Browser(origin)
     admin.login("admin", password)
 
@@ -534,12 +579,9 @@ def damaged_service(folder, origin, password):
         )
 
     def current():
-        with contextlib.closing(sqlite3.connect(folder / "data/reign.sqlite3")) as db:
-            return json.loads(
-                db.execute(
-                    "SELECT record FROM installed WHERE service_id=?", (ID,)
-                ).fetchone()[0]
-            )
+        return json.loads(
+            lab.query("SELECT record FROM installed WHERE service_id='relay-lab'")
+        )
 
     def restore(key):
         admin.call(
@@ -557,9 +599,7 @@ def damaged_service(folder, origin, password):
     wait_for(admin, lambda h: "已停用" in h)
     page = "/admin/data?service=" + ID
     bad = Inputs(admin.call(page)).values["backup"]
-    (root / "backups" / ID / bad / "database/service.sqlite3").write_bytes(
-        b"damaged-backup"
-    )
+    (root / "backups" / ID / bad / "service.pgdump").write_bytes(b"damaged-backup")
     restore(bad)
     assert current()["data_id"] == before["data_id"]
     good = Inputs(admin.call(page)).values["backup"]
@@ -569,8 +609,11 @@ def damaged_service(folder, origin, password):
         dict(data_page(admin), action="delete", backup=bad, confirm=ID),
         303,
     )
-    live = root / "services" / ID / before["data_id"] / "database/service.sqlite3"
-    live.write_bytes(b"damaged-current")
+    active = lab.query(
+        "SELECT name FROM service_databases WHERE service_id='relay-lab' AND data_id=(SELECT record::jsonb->>'data_id' FROM installed WHERE service_id='relay-lab')"
+    )
+    assert active.startswith("rg_") and len(active) == 43
+    lab.query("DELETE FROM reign_migrations WHERE version=2", active)
     restore(good)
     assert "仅留存，无法直接恢复" in admin.call(page)
     assert current()["data_id"] != before["data_id"]
@@ -602,7 +645,7 @@ def verify_reboot(origin, password):
 
 
 def standalone(browser=False):
-    with tempfile.TemporaryDirectory(prefix="reign-services-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="reign-services-") as tmp, pg.Lab() as lab:
         folder = Path(tmp)
         out = folder / "releases"
         out.mkdir()
@@ -626,7 +669,7 @@ def standalone(browser=False):
         (folder / "reign.toml").write_text(
             (ROOT / "reign.toml").read_text().replace("8780", str(port))
         )
-        env = {k: v for k, v in os.environ.items() if not k.startswith("REIGN_")}
+        env = lab.env()
         env.update(
             REIGN_ROUTE_BIND="127.0.0.1:0",
             REIGN_SERVICE_BIND="127.0.0.1:0",
@@ -674,46 +717,38 @@ def standalone(browser=False):
                 )
                 offline("restore", "--input", archive, ok=False)
                 payload = archive / "payload"
-                assert not (payload / "managed/logs").exists()
-                assert not (payload / "managed/cache").exists()
+                assert not any((payload / "managed/logs").iterdir())
+                assert not any((payload / "managed/cache").iterdir())
                 key = payload / "managed/settings.key"
                 assert key.stat().st_mode & 0o077 == 0
                 original = key.read_bytes()
                 key.write_bytes(bytes(32))
                 offline("verify-backup", "--input", archive, ok=False)
                 (folder / "data").rename(folder / "old")
+                env["REIGN_DATABASE_URL"] = lab.new_database()
                 offline("restore", "--input", archive, ok=False)
-                assert not (folder / "data/reign.sqlite3").exists()
+                assert not (folder / "data/volume.id").exists()
                 assert not (folder / "data/managed").exists()
                 key.write_bytes(original)
                 offline("restore", "--input", archive)
                 offline("verify-backup", "--input", archive)
-                with contextlib.closing(
-                    sqlite3.connect(folder / "data/reign.sqlite3")
-                ) as db:
-                    for table in [
-                        "sessions",
-                        "pending",
-                        "grants",
-                        "codes",
-                        "refresh_tokens",
-                        "devices",
-                        "portals",
-                    ]:
-                        assert (
-                            db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-                            == 0
-                        )
-                    assert (
-                        db.execute(
-                            "SELECT COUNT(*) FROM audit_events WHERE action='volume.restore'"
-                        ).fetchone()[0]
-                        == 1
+                for table in [
+                    "sessions",
+                    "pending",
+                    "grants",
+                    "codes",
+                    "refresh_tokens",
+                    "devices",
+                    "portals",
+                ]:
+                    assert lab.query(f"SELECT COUNT(*) FROM {table}") == "0"
+                assert (
+                    lab.query(
+                        "SELECT COUNT(*) FROM audit_events WHERE action='volume.restore'"
                     )
-                    assert (
-                        db.execute("SELECT COUNT(*) FROM service_backups").fetchone()[0]
-                        >= 2
-                    )
+                    == "1"
+                )
+                assert int(lab.query("SELECT count(*) FROM service_backups")) >= 2
                 profile = portal.provision(folder, env, "restored")
                 print(
                     "Offline volume backup, tamper detection, empty target, credentials revoked and new portal OK",
@@ -753,8 +788,24 @@ def standalone(browser=False):
                     elif reboot:
                         verify_reboot(origin, password)
                     else:
-                        run(origin, password, out, True)
-                        damaged_service(folder, origin, password)
+                        run(origin, password, out, True, lab)
+                        damaged_service(folder, origin, password, lab)
+                if reboot:
+                    info = offline("route-info", "--address", env["REIGN_ROUTE_BIND"])
+                    address, trust = info.stdout.strip().splitlines()
+                    subprocess.run(
+                        [
+                            ROOT / "target/debug/examples/native-check",
+                            address,
+                            trust.removeprefix("SHA-256 "),
+                            "--product",
+                        ],
+                        cwd=tmp,
+                        input=password + "\n",
+                        text=True,
+                        check=True,
+                        timeout=40,
+                    )
             finally:
                 proc.terminate()
                 proc.wait(timeout=15)

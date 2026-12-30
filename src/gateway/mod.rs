@@ -4,6 +4,7 @@
 //! Reign is the Route authentication and authorization host. All product data
 //! travels on Route connections. Only browser/OAuth control endpoints use HTTP.
 mod client;
+mod native;
 pub mod portal;
 mod proxy;
 mod registration;
@@ -35,14 +36,19 @@ pub struct Gateway {
     healthy: AtomicBool,
 }
 
+pub async fn fingerprint(cfg: &Config, db: &Db) -> Result<String> {
+    Ok(reign_package::hash(
+        Authority::public(cfg, db).await?.cert.as_ref(),
+    ))
+}
 impl Gateway {
     pub async fn bind(cfg: &Config, db: &Db) -> Result<(Self, Server, Server)> {
         let public = Authority::public(cfg, db).await?;
-        let public_server = Server::bind(
-            cfg.route_bind,
-            ServerConfig::new(public.issue(&cfg.server_name(), false)?),
-        )
-        .await?;
+        let mut identity = public.issue(&cfg.server_name(), false)?;
+        // The last certificate is an untrusted pairing candidate until its
+        // fingerprint is matched to the operator's independent copy.
+        identity.chain.push(public.cert.clone());
+        let public_server = Server::bind(cfg.route_bind, ServerConfig::new(identity)).await?;
         let host = url::Url::parse(&cfg.issuer)?.host_str().unwrap().to_owned();
         let port = cfg.route_port.unwrap_or(public_server.local_addr().port());
         let private = Authority::new(rcgen::KeyPair::generate()?, "Reign Local Services")?;
@@ -87,12 +93,15 @@ pub async fn listen(app: Shared, server: Server, internal: bool) {
                     pending: app.gateway.pending.clone(),
                     channel: Default::default(),
                 });
-                let _ = timeout(Duration::from_secs(15), async {
-                    if let Ok(conn) = incoming.authenticate(host.clone()).await {
-                        let _ = host.ready(conn).await;
-                    }
-                })
-                .await;
+                if let Ok(Ok(conn)) =
+                    timeout(Duration::from_secs(15), incoming.authenticate(host.clone())).await
+                {
+                    let _ = timeout(
+                        Duration::from_secs(app.cfg.service_startup_seconds),
+                        host.ready(conn),
+                    )
+                    .await;
+                }
             } else {
                 let host = Arc::new(client::ClientHost::new(app.clone()));
                 if let Ok(Ok(c)) =

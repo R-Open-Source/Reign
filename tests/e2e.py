@@ -11,7 +11,6 @@ import os
 import secrets
 import shutil
 import socket
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -20,6 +19,7 @@ import urllib.parse as url
 from html.parser import HTMLParser
 from pathlib import Path
 
+import pg
 import portal
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -176,7 +176,7 @@ def refresh(tokens):
     }
 
 
-def protocol(origin, password, local=None):
+def protocol(origin, password, local=None, lab=None):
     admin, member, guest = (Browser(origin) for _ in range(3))
     assert guest.call("/health")["status"] == "ok"
     assert guest.call("/.well-known/oauth-authorization-server")["issuer"] == origin
@@ -343,17 +343,17 @@ def protocol(origin, password, local=None):
         (plugins / "disabled").rename(manifest)
         admin.call("/admin/modules/reload", {"csrf": csrf}, 303)
         assert guest.route(SETTINGS, token=access) == settings
-        with sqlite3.connect(local / "data/reign.sqlite3") as db:
-            dump = "\n".join(db.iterdump())
-            assert (
-                access not in dump
-                and one["refresh_token"] not in dump
-                and password not in dump
-            )
-            assert "$argon2id$" in dump
-            db.execute(
-                "UPDATE grants SET access_expires=0 WHERE user_id=?", (admin_id,)
-            )
+        dump = lab.query(
+            "SELECT password_hash FROM users; SELECT access_hash FROM grants; SELECT hash FROM refresh_tokens;"
+        )
+        assert (
+            access not in dump
+            and one["refresh_token"] not in dump
+            and password not in dump
+        )
+        assert "$argon2id$" in dump
+        assert len(admin_id) == 43 and all(c.isalnum() or c in "-_" for c in admin_id)
+        lab.query(f"UPDATE grants SET access_expires=0 WHERE user_id='{admin_id}'")
         guest.route(PROFILE, token=access, status=401)
         print(
             "unload, invalid reload rollback, durable module data, hashed credentials, expiry OK",
@@ -411,7 +411,7 @@ def protocol(origin, password, local=None):
 
 def run_local():
     binary = ROOT / "target/debug/reign"
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, pg.Lab() as lab:
         path = Path(tmp)
         plugins = path / "plugins"
         plugins.mkdir()
@@ -427,10 +427,23 @@ def run_local():
         )
         origin = "http://localhost:" + str(port)
         password = secrets.token_urlsafe(24)
-        env = {k: v for k, v in os.environ.items() if not k.startswith("REIGN_")}
+        env = lab.env()
 
         env.update(REIGN_ROUTE_BIND="127.0.0.1:0", REIGN_SERVICE_BIND="127.0.0.1:0")
 
+        with (path / "reign.toml").open("a") as config:
+            config.write("""
+[[clients]]
+id = "native-only"
+name = "Native check"
+native_login = true
+scopes = ["profile", "offline_access"]
+[[clients]]
+id = "browser-only"
+name = "Browser check"
+redirect_uris = ["http://127.0.0.1/callback"]
+scopes = ["profile"]
+""")
         private_port = portal.configure(env, port)
 
         def cli(*args):
@@ -460,6 +473,40 @@ def run_local():
                 if cli("health").returncode == 0:
                     break
                 time.sleep(0.05)
+            # Nothing is bound to the Portal during these direct logins.
+            lab.query(
+                "INSERT INTO users(id,username,display_name,password_hash) SELECT 'native-check','native-check','Test',password_hash FROM users WHERE username='admin'"
+            )
+            info = cli("route-info", "--address", env["REIGN_ROUTE_BIND"])
+            assert info.returncode == 0
+            address, trust = info.stdout.strip().splitlines()
+            assert address == "route://" + env["REIGN_ROUTE_BIND"]
+            pin = trust.removeprefix("SHA-256 ")
+            assert len(pin) == 64
+            subprocess.run(
+                [ROOT / "target/debug/examples/native-check", address, pin],
+                cwd=tmp,
+                text=True,
+                input=password + "\n",
+                timeout=60,
+                check=True,
+            )
+            for flag in ("--no-open", "--device"):
+                refusal = subprocess.run(
+                    [ROOT / "target/debug/reign-client", "--server", address, flag],
+                    cwd=tmp,
+                    capture_output=True,
+                    timeout=4,
+                    check=False,
+                )
+                assert refusal.returncode == 2
+            assert (
+                lab.query(
+                    "SELECT COUNT(*) FROM audit_events WHERE action='account.native'"
+                )
+                == "3"
+            )
+            lab.query("DELETE FROM users WHERE username='native-check'")
             invalid = path / "invalid.portal"
             credentials = json.loads(profile.read_bytes())
             credentials["key"] = secrets.token_urlsafe(32)
@@ -484,7 +531,7 @@ def run_local():
                 md = Browser(origin).call("/.well-known/oauth-authorization-server")
                 assert md["route_dial_address"] == f"127.0.0.1:{private_port}"
                 assert "key" not in md
-                protocol(origin, password, path)
+                protocol(origin, password, path, lab)
             with portal.browser_adapter(account, port, True):
                 limited = Browser(origin)
                 limited.login("admin", password)
@@ -499,8 +546,7 @@ def run_local():
             assert cli("portal-revoke", "tester").returncode == 0
             assert not cli("portal-list").stdout.strip()
             assert cli("reset-password", "admin").returncode == 0
-            with sqlite3.connect(path / "data/reign.sqlite3") as db:
-                assert db.execute("SELECT count(*) FROM grants").fetchone()[0] == 0
+            assert lab.query("SELECT count(*) FROM grants") == "0"
             print("initialization and offline reset OK")
         finally:
             proc.terminate()

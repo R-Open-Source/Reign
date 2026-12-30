@@ -244,11 +244,20 @@ async fn home(
     let backups = backup::list(&app.db, id).await?;
     let rec = r.clone();
     let root = app.managed.root.clone();
+    let stored = if let Some(binding) = crate::objects::Binding::new(r) {
+        Some(app.objects.usage(&binding).await?)
+    } else {
+        None
+    };
+    let postgres = crate::postgres::size(&app.db, r).await?;
+    let original = stored.as_ref().map_or(0, |n| n.bytes);
     let sizes = if view.task.is_none() {
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let path = store::data_path(&root, &rec)?;
             let cache = resources::cache(&root, rec.active.id())?;
-            let size = store::measure(&path)?;
+            let mut size = store::measure(&path)?;
+            size.database = postgres;
+            size.files = original;
             let temp = if cache.try_exists()? {
                 store::measure(&cache)?.total()
             } else {
@@ -292,6 +301,11 @@ async fn home(
             @if let Some((usage,temp))=sizes{
                 @let total=usage.total().saturating_add(temp);
                 p{"数据格式 " (m.data_version) " · 合计 " (bytes(total)) "，不含备份与日志。蓝线表示各项占比。"}
+                @if let Some(objects)=&stored{
+                    p{"S3 逻辑大小 " (bytes(objects.bytes)) " · 实际存储 " (bytes(objects.stored_bytes))
+                        " · 自动压缩节省 " (bytes(objects.bytes.saturating_sub(objects.stored_bytes)))}
+                }
+                @if m.manifest_version<3{p.warning{"旧服务已停用，正在等待同发布者的 v3 迁移包。"}}
                 div.usage{
                     @for (name,size,limit) in [
                         ("数据库",usage.database,None),("文件",usage.files,policy.max_size_mb),
@@ -302,7 +316,7 @@ async fn home(
                             strong{(bytes(size))}
                             meter min="0" max=(total.max(1)) value=(size) aria-label=(name){}
                             @if let Some(mb)=limit{small{"限额 " (mb) " MiB"}}
-                            @else if name=="数据库" { @if let Some(v)=m.schema(){small{"SQLite · 结构 " (v)}}}
+                            @else if name=="数据库" { @if m.manifest_version<3{small{"旧数据待迁移"}}@else if let Some(v)=m.schema(){small{"PostgreSQL · 结构 " (v)}}}
                             @else if name=="文件" && policy.files {small{"未设限额"}}
                         }
                     }

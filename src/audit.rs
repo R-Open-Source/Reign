@@ -1,33 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
 
-//! The caller owns the transaction. No request bodies, credentials, secrets,
-//! arbitrary service messages or administrator-supplied SQL enter the audit log.
-use rusqlite::{Connection, params};
+//! Events are inserted by the same transaction as their host-side changes.
+use sqlx::PgConnection;
 
-pub fn record(
-    db: &Connection,
+pub async fn record(
+    db: &mut PgConnection,
     actor: &str,
     service: &str,
     action: &str,
     result: &str,
     target: &str,
-) -> rusqlite::Result<()> {
-    db.execute(
-        "INSERT INTO audit_events(source,actor,service_id,action,result,target) VALUES('host',?,?,?,?,?)",
-        params![actor,service,action,result,target])?;
+) -> sqlx::Result<()> {
+    sqlx::query("INSERT INTO audit_events(source,actor,service_id,action,result,target) VALUES('host',$1,$2,$3,$4,$5)")
+        .bind(actor).bind(service).bind(action).bind(result).bind(target).execute(db).await?;
     Ok(())
 }
-
-pub fn business(
-    db: &Connection,
+pub async fn business(
+    db: &mut PgConnection,
     user: &str,
     service: &str,
     operation: &str,
     event: &reign_service::AuditEvent,
-) -> rusqlite::Result<()> {
-    db.execute(
-        "INSERT INTO audit_events(source,actor,service_id,action,result,target,request_id) VALUES('service',?,?,?,?,?,?)",
-        params![user,service,event.action,event.result.as_str(),operation,event.request_id])?;
+) -> sqlx::Result<()> {
+    sqlx::query("INSERT INTO audit_events(source,actor,service_id,action,result,target,request_id) VALUES('service',$1,$2,$3,$4,$5,$6)")
+        .bind(user).bind(service).bind(&event.action).bind(event.result.as_str()).bind(operation).bind(&event.request_id)
+        .execute(db).await?;
     Ok(())
 }

@@ -1,4 +1,4 @@
-"""Upgrade a disposable real 0.3 host and v1 relay-lab. No live volume access."""
+"""Migrate a real 0.3 or 0.4 SQLite volume to PostgreSQL and S3. No live volume access."""
 
 import argparse
 import contextlib
@@ -12,6 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import pg
 import portal
 from e2e import ROOT, Browser, Inputs
 from services import (
@@ -21,7 +22,6 @@ from services import (
     ID,
     PUT,
     SCOPE,
-    data_page,
     free_port,
     import_file,
     wait_for,
@@ -32,7 +32,7 @@ def upgrade(checkout, old):
     new = ROOT / "target/debug"
     target = "linux" if sys.platform.startswith("linux") else "macos"
     target += "-arm64" if os.uname().machine in ("arm64", "aarch64") else "-amd64"
-    with tempfile.TemporaryDirectory(prefix="reign-upgrade-") as path:
+    with tempfile.TemporaryDirectory(prefix="reign-upgrade-") as path, pg.Lab() as lab:
         work = Path(path)
         env = {
             k: v
@@ -43,7 +43,7 @@ def upgrade(checkout, old):
         origin = f"http://localhost:{port}"
         (work / "plugins").mkdir()
         (work / "reign.toml").write_text(
-            (ROOT / "reign.toml").read_text().replace("8780", str(port))
+            (checkout / "reign.toml").read_text().replace("8780", str(port))
         )
         portal.configure(env, port)
         env["REIGN_SERVICE_BIND"] = "127.0.0.1:0"
@@ -109,14 +109,87 @@ def upgrade(checkout, old):
             admin.call(HOME + "/action", dict(attrs, action="install"), 303)
             wait_for(admin, lambda h: "运行中" in h and version in h)
 
-        state = {"number": 72, "label": "before upgrade"}
-        dbpath = work / "data/reign.sqlite3"
+        state = {"number": 72, "label": "before upgrade" * 200}
+        prior_version = (
+            2
+            if "manifest_version = 1"
+            in (checkout / "examples/relay-lab/service.toml").read_text()
+            else 3
+        )
         for root in [old, new]:
             if root == new:
-                run(new / "reign", "backup", "--output", work / "before")
-                run(new / "reign", "verify-backup", "--input", work / "before")
-                with contextlib.closing(sqlite3.connect(dbpath)) as db:
-                    assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+                (work / "reign.toml").write_text(
+                    (ROOT / "reign.toml").read_text().replace("8780", str(port))
+                )
+                source = work / "old"
+                (work / "data").rename(source)
+                run(
+                    sys.executable,
+                    ROOT / "scripts/migrate-sqlite.py",
+                    "--source",
+                    source,
+                    "--output",
+                    work / "before",
+                )
+                with contextlib.closing(
+                    sqlite3.connect(source / "reign.sqlite3")
+                ) as db:
+                    assert (
+                        db.execute("PRAGMA user_version").fetchone()[0] == prior_version
+                    )
+                    assert (
+                        db.execute("SELECT COUNT(*) FROM installed").fetchone()[0] == 1
+                    )
+                env.update(
+                    {k: v for k, v in lab.env().items() if k.startswith("REIGN_")}
+                )
+                # Input corruption and a failed S3 configuration must leave the
+                # target database empty and safe for a clean retry.
+                digest = work / "before/SHA256"
+                saved = digest.read_bytes()
+                digest.write_text("0" * 64)
+
+                def refuse():
+                    result = subprocess.run(
+                        [new / "reign", "import-legacy", "--input", work / "before"],
+                        cwd=work,
+                        env=env,
+                        capture_output=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    assert result.returncode and not (work / "data/volume.id").exists()
+                    assert (
+                        lab.query(
+                            "SELECT count(*) FROM pg_tables WHERE schemaname='public'"
+                        )
+                        == "0"
+                    )
+                    assert (
+                        lab.query(
+                            "SELECT count(*) FROM pg_database WHERE datname LIKE 'rgstage_%'"
+                        )
+                        == "0"
+                    )
+
+                refuse()
+                digest.write_bytes(saved)
+                bucket = env.pop("REIGN_S3_BUCKET")
+                refuse()
+                env["REIGN_S3_BUCKET"] = bucket
+                run(new / "reign", "import-legacy", "--input", work / "before")
+                assert lab.query("SELECT codec FROM service_blobs") == "zstd"
+                for table in ["sessions", "grants", "codes", "devices", "portals"]:
+                    assert lab.query(f"SELECT COUNT(*) FROM {table}") == "0"
+                assert lab.query("SELECT COUNT(*) FROM legacy_rows") == "1"
+                assert lab.query("SELECT COUNT(*) FROM service_files") == "1"
+                assert (
+                    lab.query(
+                        "SELECT COUNT(*) FROM audit_events WHERE action='volume.migrate'"
+                    )
+                    == "1"
+                )
+                profile = portal.provision(work, env, "new")
             proc = subprocess.Popen([root / "reign", "serve"], cwd=work, env=env)
             try:
                 for _ in range(150):
@@ -142,9 +215,11 @@ def upgrade(checkout, old):
                         legacy = admin.route(PUT, state, token=token)
                         assert legacy["value"] == state
                     else:
-                        wait_for(admin, lambda h: "运行中" in h)
-                        token = admin.tokens(SCOPE, CLIENT)["access_token"]
-                        assert admin.route(GET, token=token) == legacy
+                        assert "已安装（0）" in admin.call(HOME)
+                        assert "旧服务" in admin.call("/admin/data?service=" + ID)
+                        import_file(
+                            admin, csrf, (work / "1.0.0.reign").read_bytes(), 400
+                        )
                         install(admin, csrf, "2.0.0-pre.1")
 
                         def check(admin=admin, legacy=legacy):
@@ -157,28 +232,18 @@ def upgrade(checkout, old):
                             )
 
                         check()
-                        point = Inputs(admin.call("/admin/data?service=" + ID)).values[
-                            "backup"
-                        ]
-                        admin.call(
-                            "/admin/data/action",
-                            {
-                                **data_page(admin),
-                                "action": "restore",
-                                "backup": point,
-                                "confirm": ID,
-                            },
-                            303,
+                        assert lab.query("SELECT count(*) FROM legacy_rows") == "0"
+                        assert (
+                            lab.query(
+                                "SELECT count(*) FROM service_databases WHERE ready"
+                            )
+                            == "1"
                         )
-                        wait_for(admin, lambda h: "运行中" in h)
-                        check()
             finally:
                 proc.terminate()
                 proc.wait(timeout=20)
-        with contextlib.closing(sqlite3.connect(dbpath)) as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 3
         print(
-            "Real Reign 0.3 to 0.4 host, old v1 process, v2 file import and legacy restore OK",
+            f"Legacy SQLite v{prior_version} account, CA, personal space, old bundle rejection, PostgreSQL import and S3 readback OK",
             flush=True,
         )
 

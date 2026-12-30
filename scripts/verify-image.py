@@ -43,10 +43,35 @@ def check(archive, arch, version, binary):
                     if key == "reign":
                         assert item.mode & 0o777 == 0o555
                     files[key] = layer.extractfile(item).read()
-        assert set(files) == {
+        loader = "ld-musl-" + {"amd64": "x86_64", "arm64": "aarch64"}[arch] + ".so.1"
+        libraries = {
+            "usr/lib/libpq.so.5",
+            "usr/lib/libcom_err.so.2",
+            "usr/lib/libcrypto.so.3",
+            "usr/lib/libgssapi_krb5.so.2",
+            "usr/lib/libk5crypto.so.3",
+            "usr/lib/libkeyutils.so.1",
+            "usr/lib/libkrb5.so.3",
+            "usr/lib/libkrb5support.so.0",
+            "usr/lib/liblber.so.2",
+            "usr/lib/libldap.so.2",
+            "usr/lib/liblz4.so.1",
+            "usr/lib/libsasl2.so.3",
+            "usr/lib/libssl.so.3",
+            "usr/lib/libz.so.1",
+            "usr/lib/libzstd.so.1",
+        }
+        executables = {
             "reign",
+            "usr/bin/pg_dump",
+            "usr/bin/pg_restore",
+            "lib/" + loader,
+        }
+        assert set(files) == libraries | executables | {
+            "etc/ssl/certs/ca-certificates.crt",
             "reign.toml",
             "data/.keep",
+            "POSTGRES-NOTICES",
             "plugins/.keep",
             "LICENSE",
             "ROUTE-EXCEPTION",
@@ -54,6 +79,10 @@ def check(archive, arch, version, binary):
             "route-sdk/THIRD-PARTY-NOTICES",
             "route-sdk/UPSTREAM",
         }, sorted(files)
+        assert (
+            files["POSTGRES-NOTICES"]
+            == (ROOT / "docker/rootfs/POSTGRES-NOTICES").read_bytes()
+        )
         for name in ["LICENSE", "ROUTE-EXCEPTION"]:
             assert files[name] == (ROOT / name).read_bytes()
         for name in ["BINARY-LICENSE", "THIRD-PARTY-NOTICES", "UPSTREAM"]:
@@ -62,11 +91,15 @@ def check(archive, arch, version, binary):
                 == (ROOT / "vendor" / "route-sdk" / name).read_bytes()
             )
         assert files["reign.toml"] == (ROOT / "reign.toml").read_bytes()
-        header = files["reign"][:20]
-        assert header[:6] == b"\x7fELF\x02\x01"
-        assert (
-            int.from_bytes(header[18:20], "little") == {"amd64": 62, "arm64": 183}[arch]
-        )
+        for path in executables | libraries:
+            header = files[path][:20]
+            assert header[:6] == b"\x7fELF\x02\x01"
+            assert (
+                int.from_bytes(header[18:20], "little")
+                == {"amd64": 62, "arm64": 183}[arch]
+            )
+        assert "REIGN_STATE_DIR=/data" in settings["Env"]
+        assert not any(v.startswith("REIGN_DATABASE=") for v in settings["Env"])
         if binary:
             assert files["reign"] == Path(binary).read_bytes()
         print(f"Verified {archive.name} · linux/{arch} · {len(files['reign'])} bytes")

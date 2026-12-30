@@ -15,14 +15,15 @@ exclude = ["vendor/route-sdk"]
 resolver = "3"
 
 [workspace.package]
-version = "0.4.0-pre.1"
+version = "0.5.0-pre.1"
 license = "AGPL-3.0-only"
 repository = "https://github.com/R-Open-Source/Reign"
 edition = "2024"
 rust-version = "1.91"
 
 [workspace.dependencies]
-rusqlite = { version = "0.44", features = ["bundled", "backup"] }
+sqlx = { version = "=0.8.6", default-features = false, features = ["postgres","runtime-tokio","tls-rustls-aws-lc-rs"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
 anyhow = "1"
 axum = "0.8"
 route = { package = "route-sdk", version = "=1.0.0-pre.2", path = "vendor/route-sdk" }
@@ -36,7 +37,7 @@ reign-module = { path = "crates/reign-module" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "sync", "io-util", "process"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "sync", "io-util", "process", "fs"] }
 url = "2.5"
 subtle = "2.6"
 
@@ -63,7 +64,7 @@ reqwest.workspace = true
 semver.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs"] }
 time = "0.3"
-rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+rustls.workspace = true
 zeroize = "1"
 
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -73,7 +74,12 @@ rand = "0.9"
 reign-module.workspace = true
 rpassword = "8"
 ring = "0.17"
-rusqlite.workspace = true
+sqlx.workspace = true
+percent-encoding = "2"
+object_store = { version = "=0.14.2", default-features = false, features = ["aws"] }
+futures-util = "0.3"
+zstd = "0.13"
+bytes = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
