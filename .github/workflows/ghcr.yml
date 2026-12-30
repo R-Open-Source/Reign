@@ -1,0 +1,108 @@
+name: Publish Reign preview to GHCR
+run-name: GHCR · ${{ inputs.tag || github.event.release.tag_name }}
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published pre-release tag, for example v0.5.0-pre.1
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: reign-ghcr-preview
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'R-Open-Source/Reign' &&
+      ((github.event_name == 'release' && github.event.release.prerelease) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - name: Use the publisher from the protected branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify published assets and assemble the OCI index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-pre\.[0-9]+$ ]]
+          version=${TAG#v}
+          revision=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          git merge-base --is-ancestor "$revision" HEAD
+
+          work="$RUNNER_TEMP/ghcr"
+          mkdir -p "$work/ref/scripts" "$work/assets"
+          git archive "$revision" -- Cargo.toml LICENSE ROUTE-EXCEPTION \
+            docker/rootfs vendor/route-sdk reign.toml | tar -xf - -C "$work/ref"
+          cp scripts/verify-image.py "$work/ref/scripts/"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$work/release.json"
+          jq -e '.prerelease and (.draft | not)' "$work/release.json"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$work/assets" \
+            --pattern "reign-$version-linux-amd64.tar.gz" \
+            --pattern "reign-$version-linux-arm64.tar.gz"
+          python3 -I -B scripts/ghcr-oci.py "$TAG" "$revision" "$work/release.json" \
+            "$work/assets" "$work/ref" "$work/layout"
+
+      - name: Publish both platforms without rebuilding or tagging latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ghcr"
+          image=ghcr.io/r-open-source/reign
+          version=${TAG#v}
+          digest=$(jq -er '.manifests[0].digest' layout/index.json)
+          auth="$PWD/auth.json"
+          trap 'rm -f "$auth"' EXIT
+          printf '%s' "$GH_TOKEN" | skopeo login --authfile "$auth" \
+            --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+
+          # Retries can restore a missing alias but may not replace version tags.
+          for ref in "$version" "$TAG"; do
+            if skopeo inspect --authfile "$auth" --raw "docker://$image:$ref" > existing 2> lookup.err; then
+              if [[ "sha256:$(sha256sum existing | cut -d' ' -f1)" != "$digest" ]]; then
+                echo "::error::Refusing to replace $image:$ref"
+                exit 1
+              fi
+            elif ! grep -Eiq 'manifest unknown|name unknown|404 Not Found' lookup.err; then
+              # A first-ever pull can be denied before the package exists.
+              # Continue only if the Packages API confirms that condition.
+              if ! grep -Eiq '403 Forbidden|denied: denied' lookup.err ||
+                 gh api orgs/R-Open-Source/packages/container/reign > package.json 2> package.err ||
+                 ! grep -Fq 'HTTP 404' package.err; then
+                cat lookup.err >&2
+                exit 1
+              fi
+            fi
+          done
+
+          # A manual backfill must not move preview to an older release.
+          newest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.prerelease and (.draft | not)) | .tag_name' |
+            grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-pre\.[0-9]+$' | sort -V | tail -1)
+          refs=("$version" "$TAG")
+          if [[ "$TAG" == "$newest" ]]; then refs+=(preview); fi
+          for ref in "${refs[@]}"; do
+            skopeo copy --all --preserve-digests --retry-times 3 --authfile "$auth" \
+              oci:layout:release "docker://$image:$ref"
+            skopeo inspect --authfile "$auth" --raw "docker://$image:$ref" > pushed
+            test "sha256:$(sha256sum pushed | cut -d' ' -f1)" = "$digest"
+            printf '%s\n' "- $image:$ref · $digest" >> "$GITHUB_STEP_SUMMARY"
+          done
