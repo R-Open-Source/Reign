@@ -20,6 +20,13 @@ SDK = ROOT / "vendor/route-sdk"
 def copy(src, dest, executable=False):
     if src.is_symlink() or not src.is_file():
         raise ValueError("missing or unexpected release input " + str(src))
+    if src.suffix == ".wasm" or (executable and src.suffix != ".py"):
+        data = src.read_bytes()
+        markers = [b"/Users/", b"/home/runner/", b"/private/var/folders/", b"BEGIN PRIVATE KEY"]
+        if len(str(Path.home())) > 3:
+            markers.append(str(Path.home()).encode())
+        if any(marker in data for marker in markers):
+            raise ValueError(f"Rebuild {src.name} with remapped paths and no embedded secrets")
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src, dest)
     dest.chmod(0o755 if executable else 0o644)

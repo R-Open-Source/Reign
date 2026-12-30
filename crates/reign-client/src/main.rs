@@ -1,19 +1,33 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
 
+mod pairing;
+
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use reign_client::NativeClient;
 use reign_client::{ReignClient, TokenResponse};
-use std::io::{self, IsTerminal, Write};
+use std::{
+    io::{self, IsTerminal, Write},
+    path::PathBuf,
+};
 
 #[derive(Parser)]
 #[command(version, about)]
 struct Options {
     /// Route 服务地址。默认直接登录，不启动浏览器
-    #[arg(long,default_value="route://localhost:8788",conflicts_with_all=["device","no_open"])]
-    server: String,
-    /// 通过独立渠道核对的 Reign 根证书 SHA-256
+    #[arg(long,conflicts_with_all=["device","no_open"])]
+    server: Option<String>,
+    /// 创建设备私钥文件，只输出交给管理员的公钥
+    #[arg(long, exclusive = true)]
+    generate_device_key: Option<PathBuf>,
+    /// 管理员签发的配对文件。默认使用文件对应的永久 ID
+    #[arg(long,requires_all=["device_key","fingerprint"],conflicts_with_all=["device","no_open","issuer"])]
+    pairing: Option<PathBuf>,
+    /// 使用本地设备密钥，并在同目录保存已接受的版本
+    #[arg(long, requires = "pairing")]
+    device_key: Option<PathBuf>,
+    /// 独立核对的 SHA-256，直连时为根证书指纹，配对时为配对指纹
     #[arg(long)]
     fingerprint: Option<String>,
     /// 直接登录用户名，密码只从终端或标准输入读取
@@ -44,6 +58,9 @@ struct Options {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Options::parse();
+    if let Some(path) = &args.generate_device_key {
+        return pairing::generate(path).await;
+    }
 
     let mut scopes = vec!["profile"];
     if args.verify {
@@ -101,19 +118,32 @@ fn line(prompt: &str) -> Result<String> {
     Ok(s.trim_end_matches(['\r', '\n']).to_owned())
 }
 async fn direct(args: &Options, scopes: &[&str]) -> Result<()> {
-    let offer = NativeClient::discover(&args.server).await?;
-    eprintln!("{}  SHA-256 {}", args.server, offer.fingerprint());
-    let trusted = match args.fingerprint.as_deref() {
-        Some(pin) => offer.verify(pin)?,
-        None => {
-            ensure!(
-                io::stdin().is_terminal(),
-                "首次连接请指定 --fingerprint，指纹由管理员独立提供"
-            );
-            offer.verify(&line("输入管理员提供的完整指纹  ")?)?
-        }
-    };
-    let client = NativeClient::new(trusted, &args.client_id)?.tcp_only(args.tcp);
+    let client = if let Some(file) = &args.pairing {
+        pairing::load(
+            file,
+            args.device_key.as_deref().context("缺少设备密钥")?,
+            args.fingerprint.as_deref().context("缺少配对指纹")?,
+            &args.client_id,
+            args.server.as_deref(),
+        )
+        .await?
+    } else {
+        let address = args.server.as_deref().unwrap_or("route://localhost");
+        let offer = NativeClient::discover(address).await?;
+        eprintln!("{}  SHA-256 {}", address, offer.fingerprint());
+        let trusted = match args.fingerprint.as_deref() {
+            Some(pin) => offer.verify(pin)?,
+            None => {
+                ensure!(
+                    io::stdin().is_terminal(),
+                    "首次连接请指定 --fingerprint，指纹由管理员独立提供"
+                );
+                offer.verify(&line("输入管理员提供的完整指纹  ")?)?
+            }
+        };
+        NativeClient::new(trusted, &args.client_id)?
+    }
+    .tcp_only(args.tcp);
     let login = client.begin(scopes).await?;
     eprintln!("{} 请求访问", login.consent.name);
     for item in &login.consent.permissions {

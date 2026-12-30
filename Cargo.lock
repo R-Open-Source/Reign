@@ -1669,7 +1669,7 @@ dependencies = [
 
 [[package]]
 name = "preferences"
-version = "0.5.0-pre.1"
+version = "0.5.0-pre.2"
 dependencies = [
  "reign-module",
  "serde_json",
@@ -1902,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "reign"
-version = "0.5.0-pre.1"
+version = "0.5.0-pre.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1946,7 +1946,7 @@ dependencies = [
 
 [[package]]
 name = "reign-client"
-version = "0.5.0-pre.1"
+version = "0.5.0-pre.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -1962,6 +1962,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "subtle",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "url",
@@ -1970,7 +1971,7 @@ dependencies = [
 
 [[package]]
 name = "reign-module"
-version = "0.5.0-pre.1"
+version = "0.5.0-pre.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1978,7 +1979,7 @@ dependencies = [
 
 [[package]]
 name = "reign-package"
-version = "0.5.0-pre.1"
+version = "0.5.0-pre.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1996,7 +1997,7 @@ dependencies = [
 
 [[package]]
 name = "reign-portal"
-version = "0.5.0-pre.1"
+version = "0.5.0-pre.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2012,7 +2013,7 @@ dependencies = [
 
 [[package]]
 name = "reign-service"
-version = "0.5.0-pre.1"
+version = "0.5.0-pre.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2028,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "relay-lab"
-version = "0.5.0-pre.1"
+version = "0.5.0-pre.2"
 dependencies = [
  "anyhow",
  "reign-service",
@@ -2130,7 +2131,7 @@ dependencies = [
 
 [[package]]
 name = "route-sdk"
-version = "1.0.0-pre.2"
+version = "1.0.0-pre.3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

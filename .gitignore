@@ -19,6 +19,8 @@ __pycache__/
 *.portal.json
 *.pem
 *.key
+*.route-mark
+*.route-pairing.json
 *.p12
 *.pass
 *.secret

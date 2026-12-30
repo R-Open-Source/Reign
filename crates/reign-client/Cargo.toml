@@ -9,7 +9,7 @@ rust-version.workspace = true
 
 [features]
 default = ["cli"]
-cli = ["browser-oauth", "dep:clap", "dep:open", "dep:rpassword"]
+cli = ["browser-oauth", "dep:tempfile", "dep:clap", "dep:open", "dep:rpassword"]
 browser-oauth = ["dep:axum", "dep:reqwest", "dep:subtle", "oauth2/reqwest", "oauth2/rustls-tls"]
 
 [[bin]]
@@ -22,6 +22,7 @@ name = "route-check"
 required-features = ["browser-oauth"]
 
 [dependencies]
+tempfile = { version = "3", optional = true }
 anyhow.workspace = true
 axum = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }

@@ -506,6 +506,60 @@ scopes = ["profile"]
                 )
                 == "3"
             )
+            # Issue for this device only. No plaintext endpoint in the invitation.
+            native = ROOT / "target/debug/reign-client"
+            key, wrong = path / "device.key", path / "other.key"
+            offer = path / "pairing.json"
+            def device_key(file):
+                return subprocess.check_output(
+                    [native, "--generate-device-key", file], cwd=tmp, text=True, timeout=10
+                ).strip()
+
+            device = device_key(key)
+            assert len(device) == 43 and key.stat().st_size == 32
+            assert device_key(wrong) != device
+            def invitation():
+                result = cli("route-invite", "--device-public", device, "--address", address)
+                assert result.returncode == 0, result.stderr
+                value = json.loads(result.stdout)
+                assert set(value) == {"format", "ca_der", "issuer_public", "address", "id"}
+                assert address not in result.stdout and value["address"].startswith("route://enc/v1/")
+                digest = next(line.split()[-1] for line in result.stderr.splitlines()
+                              if line.startswith("Pairing SHA-256 "))
+                assert len(digest) == 64
+                return result.stdout, digest, value
+
+            original, pairing_pin, first = invitation()
+            offer.write_text(original)
+            def login(*flags, file=key, digest=pairing_pin, success=True):
+                result = subprocess.run(
+                    [native, "--pairing", offer, "--device-key", file,
+                     "--fingerprint", digest, "--client-id", "native-only",
+                     "--username", "native-check", "--approve", "--verify", *flags],
+                    input=password+"\n", text=True, cwd=tmp, capture_output=True, timeout=25,
+                )
+                assert (result.returncode == 0) == success, result.stderr[:300]
+                assert first["address"] not in result.stderr + result.stdout
+
+            login(file=wrong, success=False)
+            login(digest="00"*32, success=False)
+            login("--server", address, success=False)
+            login("--server", first["address"])
+            proc.terminate()
+            proc.wait(timeout=10)
+            proc = subprocess.Popen([binary, "serve"], cwd=tmp, env=env)
+            for _ in range(100):
+                if cli("health").returncode == 0:
+                    break
+                time.sleep(0.05)
+            login("--server", "route://id/"+first["id"], "--tcp")
+            changed, same_pin, latest = invitation()
+            assert first["id"] == latest["id"] and same_pin == pairing_pin
+            offer.write_text(changed)
+            login()
+            offer.write_text(original)
+            login(success=False)
+            print("Route pairing, signed URI, stable ID, restart and rollback rejection OK", flush=True)
             lab.query("DELETE FROM users WHERE username='native-check'")
             invalid = path / "invalid.portal"
             credentials = json.loads(profile.read_bytes())

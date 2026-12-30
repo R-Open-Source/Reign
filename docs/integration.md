@@ -1,6 +1,6 @@
 # R Open Source 统一接入规范 v3
 
-适用 **Reign v0.5.0-pre.1** 和同标签的 `reign-service`、`reign-package`、`reign-client`。受管服务只加载 v3 签名包。Route 线协议与 C ABI 仍为 v1。旧版 SQLite 实例先[离线迁移](recovery.md#从-sqlite-离线迁移)，旧服务必须改造后重新签名。Wasm 模块保留[原有接口](modules.md)，数据由宿主写入 PostgreSQL。
+适用 **Reign v0.5.0-pre.2** 和同标签的 `reign-service`、`reign-package`、`reign-client`。受管服务只加载 v3 签名包。Route 线协议与 C ABI 仍为 v1。旧版 SQLite 实例先[离线迁移](recovery.md#从-sqlite-离线迁移)，旧服务必须改造后重新签名。Wasm 模块保留[原有接口](modules.md)，数据由宿主写入 PostgreSQL。
 
 ## 三个产品先改哪些地方
 
@@ -41,7 +41,7 @@
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
-reign-service = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.0-pre.1" }
+reign-service = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.0-pre.2" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

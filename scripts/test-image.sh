@@ -3,7 +3,7 @@
 # on the test host. Reign publishes only the two transports of one Route port.
 set -eu
 cd "$(dirname "$0")/.."
-export REIGN_IMAGE=${1:-reign:0.5.0-pre.1}
+export REIGN_IMAGE=${1:-reign:0.5.0-pre.2}
 docker image inspect "$REIGN_IMAGE" >/dev/null
 export REIGN_ROUTE_CHECK=${REIGN_ROUTE_CHECK:-"$PWD/target/debug/examples/route-check"}
 portal=${REIGN_PORTAL:-"$PWD/target/debug/reign-portal"}
@@ -140,6 +140,11 @@ aws-sigv4="aws:amz:us-east-1:s3"
 EOF
 curl -q --noproxy '*' --silent --show-error --fail --retry 25 --retry-connrefused --retry-delay 1 \
     --connect-timeout 3 --max-time 5 --config "$tmp/s3.curl" -X PUT "http://$s3/$REIGN_S3_BUCKET" -o /dev/null
+candidate=$REIGN_IMAGE
+if [ -n "${REIGN_UPGRADE_FROM:-}" ]; then
+    docker image inspect "$REIGN_UPGRADE_FROM" >/dev/null
+    export REIGN_IMAGE=$REIGN_UPGRADE_FROM
+fi
 compose run --rm --no-deps --pull never -T reign check </dev/null
 compose run --rm --no-deps --pull never -T reign init < "$tmp/password"
 compose run --rm --no-deps --pull never -T reign storage-check </dev/null
@@ -147,6 +152,14 @@ pin=$(compose run --rm --no-deps --pull never -T reign route-info </dev/null | a
 test -n "$pin"
 compose run --rm --no-deps --pull never -T reign portal-create check --management \
     --address "127.0.0.1:$REIGN_ROUTE_PORT" > "$tmp/test.portal" </dev/null
+if [ "$REIGN_IMAGE" != "$candidate" ]; then
+    compose up -d --no-deps --no-build --pull never --wait --wait-timeout 100 reign
+    "$client" --server "route://127.0.0.1:$REIGN_ROUTE_PORT" --username admin \
+        --fingerprint "$pin" --approve --verify <"$tmp/password"
+    compose stop -t 15 reign
+    export REIGN_IMAGE=$candidate
+    echo 'Previous preview initialized and verified, retaining its volume and trust anchor'
+fi
 compose up -d --no-deps --no-build --pull never --wait --wait-timeout 100 reign
 id=$(compose ps -q reign)
 docker inspect "$id" | python3 -c '
@@ -172,6 +185,11 @@ for mode in auto tcp; do
     if [ "$mode" = tcp ]; then set -- --tcp; fi
     "$client" --server "$route" --username admin --fingerprint "$pin" --approve --verify "$@" <"$tmp/password"
 done
+device_public=$("$client" --generate-device-key "$tmp/device.key")
+compose exec -T reign /reign route-invite --address "$route" --device-public "$device_public" \
+    > "$tmp/offer.json" 2> "$tmp/pairing-info"
+pairing_pin=$(awk '/^Pairing SHA-256 / {print $3}' "$tmp/pairing-info")
+test "${#pairing_pin}" -eq 64
 start_adapter
 python3 -B tests/e2e.py --disposable-port "$REIGN_PORT" < "$tmp/password"
 if [ -n "$packages" ]; then
@@ -182,6 +200,9 @@ echo 'Service lifecycle kept the original Reign container'
 stop_adapter
 compose up -d --no-deps --no-build --pull never --force-recreate --wait --wait-timeout 100 reign
 test "$(compose ps -q reign)" != "$id"
+"$client" --pairing "$tmp/offer.json" --device-key "$tmp/device.key" \
+    --fingerprint "$pairing_pin" --username admin --approve --verify <"$tmp/password"
+echo 'Paired Route login survived container replacement'
 start_adapter
 python3 -B - "$REIGN_ISSUER" "$tmp/password" <<'PY'
 import sys

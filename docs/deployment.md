@@ -65,7 +65,7 @@ REIGN_PUBLISHERS=替换为发布公钥
 
 | 配置 | 默认值及说明 |
 | --- | --- |
-| `REIGN_IMAGE` | 仓库 Compose 默认 `ghcr.io/r-open-source/reign:0.5.0-pre.1`，离线包默认 `reign:0.5.0-pre.1` |
+| `REIGN_IMAGE` | 仓库 Compose 默认 `ghcr.io/r-open-source/reign:0.5.0-pre.2`，离线包默认 `reign:0.5.0-pre.2` |
 | `REIGN_DATABASE_URL` | 必填，或用 `REIGN_DATABASE_URL_FILE`。旧的 `REIGN_DATABASE` 已禁用 |
 | `REIGN_STATE_DIR` | 镜像内为 `/data`，持久保存卷标识、配置密钥、签名包、恢复点与工作区。原生运行也可在 `reign.toml` 配置 `state_dir` |
 | `REIGN_S3_ENDPOINT`、`REIGN_S3_BUCKET` | S3 根地址和预建桶名 |
@@ -85,22 +85,22 @@ REIGN_PUBLISHERS=替换为发布公钥
 
 ### 获取镜像
 
-**在线拉取**。在包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录中执行。当前仓库的 Compose 已固定版本。使用 `v0.5.0-pre.1` 标签或对应离线包的部署文件时，先在 `.env` 写入 `REIGN_IMAGE=ghcr.io/r-open-source/reign:0.5.0-pre.1`。
+**在线拉取**时在包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录中执行。仓库的 Compose 已固定 GHCR 版本。使用离线包内的部署文件时，先在 `.env` 写入 `REIGN_IMAGE=ghcr.io/r-open-source/reign:0.5.0-pre.2`。
 
 ```sh
 docker compose pull reign
 docker compose config --images
 ```
 
-[GHCR 镜像](https://github.com/R-Open-Source/Reign/pkgs/container/reign) 同时支持 `linux/amd64` 和 `linux/arm64`。`0.5.0-pre.1` 与 `v0.5.0-pre.1` 指向同一个多架构索引。只有显式指定 `REIGN_IMAGE=ghcr.io/r-open-source/reign:preview` 才会在拉取时跟随预览版本。需要锁定镜像内容时使用 `ghcr.io/r-open-source/reign@sha256:<多架构索引摘要>`。预发布不更新 `latest`。
+[GHCR 镜像](https://github.com/R-Open-Source/Reign/pkgs/container/reign) 同时支持 `linux/amd64` 和 `linux/arm64`。`0.5.0-pre.2` 与 `v0.5.0-pre.2` 指向同一个多架构索引。只有显式指定 `REIGN_IMAGE=ghcr.io/r-open-source/reign:preview` 才会在拉取时跟随预览版本。需要锁定镜像内容时使用 `ghcr.io/r-open-source/reign@sha256:<多架构索引摘要>`。预发布不更新 `latest`。
 
 **离线导入**。解压对应架构的发行包后，使用包内的 `deploy/compose.yaml`。清除环境中指向其他镜像的 `REIGN_IMAGE` 覆盖项。
 
 ```sh
 sha256sum -c SHA256SUMS
 cd deploy
-docker load -i ../reign-0.5.0-pre.1-linux-amd64.tar
-# ARM64 主机使用 ../reign-0.5.0-pre.1-linux-arm64.tar
+docker load -i ../reign-0.5.0-pre.2-linux-amd64.tar
+# ARM64 主机使用 ../reign-0.5.0-pre.2-linux-arm64.tar
 ```
 
 ### 首次启动
@@ -118,7 +118,7 @@ docker compose exec reign /reign health
 docker compose ps
 ```
 
-两种架构的离线镜像均标记为 `reign:0.5.0-pre.1`，同一台主机只导入所需架构。首次初始化请交互输入管理员密码，之后无需再运行 `init`。原生服务安装或更新在网页上完成。
+两种架构的离线镜像均标记为 `reign:0.5.0-pre.2`，同一台主机只导入所需架构。首次初始化请交互输入管理员密码，之后无需再运行 `init`。原生服务安装或更新在网页上完成。
 
 ### 连接自有应用
 
@@ -165,7 +165,7 @@ rustup target add wasm32-unknown-unknown
 REIGN_PACK="$PWD/target/release/reign-pack" python3 -B tests/services.py --browser
 
 docker compose -f compose.yaml -f compose.build.yaml build
-./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.0-pre.1
+./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.0-pre.2
 ./scripts/package.sh
 ```
 
@@ -176,7 +176,7 @@ work=$(mktemp -d)
 REIGN_PACK="$PWD/target/release/reign-pack" python3 -B tests/services.py \
   --build-for linux-amd64 --program target/x86_64-unknown-linux-musl/release/relay-lab \
   --releases "$work"
-REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.0-pre.1
+REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.0-pre.2
 ```
 
 在 ARM64 目标上把两个架构名换成 `linux-arm64` 和 `aarch64-unknown-linux-musl`。完成后删除这次创建的样例目录。镜像测试使用随机 Compose 项目名和独立卷，会核对端口、权限、OAuth、Route、服务安装、恢复及重建持久性。
@@ -196,6 +196,8 @@ REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh ghcr.io/r-open-source/reign:
 自行打包时先按照前文生成镜像和 Wasm 模块。将 `preferences.wasm` 放进 `dist/`。为需要的目标编译三个工具后，把它们的目录交给 `scripts/bundle.py`。
 
 ```sh
+export RUSTFLAGS="--remap-path-prefix=$HOME=/builder --remap-path-prefix=$PWD=/src --remap-path-scope=all"
+cargo build --locked --release --target wasm32-unknown-unknown -p preferences
 cargo build --locked --release --target x86_64-unknown-linux-musl \
   -p reign-portal -p reign-package -p reign-client --bins
 cp target/wasm32-unknown-unknown/release/preferences.wasm dist/

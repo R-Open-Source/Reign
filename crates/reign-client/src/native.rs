@@ -8,6 +8,7 @@ use super::{B64, Profile, TokenResponse, Tokens};
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use oauth2::{PkceCodeChallenge, PkceCodeVerifier};
+use route::address::{AddressBook, AddressClient, AddressKind, VersionMark, parse_address};
 use route::{ClientConfig, Codec, Connection, Credentials, Mode, Open, Protection, RootCertStore};
 use rustls::{
     DigitallySignedStruct, SignatureScheme,
@@ -22,38 +23,17 @@ use std::{
     time::Duration,
 };
 use tokio::{net::TcpStream, time::timeout};
-use url::Url;
 use zeroize::Zeroizing;
 
 const SERVER: &str = "route.reign.invalid";
-const DEFAULT_PORT: u16 = 8788;
 
 /// The address is only a dial target. Never put passwords or a bearer token
 /// in its authority, query string, path or fragment.
 fn endpoint(raw: &str) -> Result<(String, u16)> {
-    let bad = || anyhow::anyhow!("请输入 route://主机:端口");
-    ensure!(
-        raw.len() <= 512
-            && raw.starts_with("route://")
-            && !raw.chars().any(|c| c.is_whitespace() || c.is_control())
-            && !raw[8..].contains(['@', '/', '?', '#', '\\', '%'])
-            && !raw.ends_with(':'),
-        "请输入 route://主机:端口"
-    );
-    let url = Url::parse(raw).map_err(|_| bad())?;
-    let host = url.host_str().ok_or_else(bad)?.trim_matches(['[', ']']);
-    let port = url.port().unwrap_or(DEFAULT_PORT);
-    ensure!(
-        port != 0
-            && !host.is_empty()
-            && host.len() <= 253
-            && host.is_ascii()
-            && host
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b".:-".contains(&c)),
-        "Route 地址或端口无效"
-    );
-    Ok((host.to_owned(), port))
+    match parse_address(raw).context("请输入有效的 Route 直连地址")? {
+        AddressKind::Direct { host, port } => Ok((host, port)),
+        _ => anyhow::bail!("加密地址或永久 ID 请使用配对文件"),
+    }
 }
 async fn resolve(address: &str) -> Result<SocketAddr> {
     let (host, port) = endpoint(address)?;
@@ -156,7 +136,7 @@ impl TrustedServer {
         &self.sha256
     }
     fn roots(&self) -> Result<RootCertStore> {
-        endpoint(&self.address)?;
+        parse_address(&self.address)?;
         ensure!(self.ca_der.len() <= 11000, "无效的服务器证书");
         let ca = B64.decode(&self.ca_der)?;
         ensure!(fingerprint(&ca) == self.sha256, "保存的服务器指纹不一致");
@@ -178,6 +158,17 @@ pub struct NativeClient {
     server: TrustedServer,
     id: String,
     tcp_only: bool,
+    pairing: Option<(AddressBook, String)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairingFile {
+    format: u8,
+    id: String,
+    ca_der: String,
+    issuer_public: String,
+    address: String,
 }
 #[derive(Deserialize)]
 pub struct Permission {
@@ -224,6 +215,78 @@ async fn request<T: DeserializeOwned>(
     serde_json::from_slice(&result).map_err(|_| anyhow::anyhow!("无效的 Reign 响应"))
 }
 impl NativeClient {
+    /// Import a device-bound invitation. Obtain the pairing pin independently
+    /// from the operator. Supply the last accepted mark for this ID, then save
+    /// the returned mark before beginning login. No network access occurs here.
+    /// By default, use the permanent ID. A supplied URI must match the file.
+    pub async fn paired(
+        file: &[u8],
+        pin: &str,
+        secret: &[u8],
+        previous: Option<&VersionMark>,
+        client_id: &str,
+        uri: Option<&str>,
+    ) -> Result<(Self, VersionMark)> {
+        ensure!(
+            file.len() <= 16384 && secret.len() == 32,
+            "无效的设备密钥或配对文件"
+        );
+        ensure!(
+            !client_id.is_empty() && client_id.len() <= 64,
+            "客户端 ID 无效"
+        );
+        let offer: PairingFile =
+            serde_json::from_slice(file).map_err(|_| anyhow::anyhow!("配对文件格式错误"))?;
+        ensure!(
+            offer.format == 1 && offer.ca_der.len() <= 11000,
+            "不支持的配对配置"
+        );
+        let ca = B64.decode(&offer.ca_der)?;
+        let issuer: [u8; 32] = B64
+            .decode(offer.issuer_public)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("签发公钥无效"))?;
+        let expected = Sha256::new()
+            .chain_update(b"reign-route-v1\0")
+            .chain_update(Sha256::digest(&ca))
+            .chain_update(issuer)
+            .chain_update(offer.id.as_bytes())
+            .finalize();
+        ensure!(
+            format!("{expected:x}").eq_ignore_ascii_case(pin.trim()),
+            "配对指纹不一致，已中止登录"
+        );
+        let stable = format!("route://id/{}", offer.id);
+        let address = uri.unwrap_or(&stable);
+        ensure!(
+            address == stable || address == offer.address,
+            "地址与配对文件不匹配"
+        );
+        let book = AddressBook::new().await?;
+        book.trust_issuer(&issuer).await?;
+        book.add_device(secret).await?;
+        if let Some(mark) = previous {
+            ensure!(mark.id == offer.id, "设备已绑定其他入口");
+            book.restore(mark).await?;
+        }
+        let accepted = book.install(&offer.id, &offer.address).await?;
+        let server = TrustedServer {
+            address: address.to_owned(),
+            sha256: fingerprint(&ca),
+            ca_der: offer.ca_der,
+        };
+        server.roots()?;
+        Ok((
+            Self {
+                server,
+                id: client_id.to_owned(),
+                tcp_only: false,
+                pairing: Some((book, offer.id)),
+            },
+            accepted,
+        ))
+    }
+
     /// No user, password, session or HTTP request is sent during discovery.
     pub async fn discover(address: &str) -> Result<PairingCandidate> {
         let addr = resolve(address).await?;
@@ -259,6 +322,7 @@ impl NativeClient {
         })
     }
     pub fn new(server: TrustedServer, client_id: &str) -> Result<Self> {
+        endpoint(&server.address)?;
         server.roots()?;
         ensure!(
             !client_id.is_empty() && client_id.len() <= 64,
@@ -268,6 +332,7 @@ impl NativeClient {
             server,
             id: client_id.into(),
             tcp_only: false,
+            pairing: None,
         })
     }
     pub fn tcp_only(mut self, yes: bool) -> Self {
@@ -277,7 +342,10 @@ impl NativeClient {
     pub fn server(&self) -> &TrustedServer {
         &self.server
     }
+    /// Structured socket compatibility for direct endpoints. Paired clients
+    /// must use address_config to keep the ID and signed certificate constraints.
     pub async fn route_config(&self) -> Result<ClientConfig> {
+        ensure!(self.pairing.is_none(), "配对入口请使用 address_config");
         let mut cfg = ClientConfig::new(
             resolve(&self.server.address).await?,
             SERVER,
@@ -288,12 +356,29 @@ impl NativeClient {
         }
         Ok(cfg)
     }
+    /// Only dial the approved URI in server().address() with this configuration.
+    pub fn address_config(&self) -> Result<AddressClient> {
+        let mut client = AddressClient::new(self.server.roots()?);
+        if let Some((book, id)) = &self.pairing {
+            client.book = Some(book.clone());
+            client.expected_id = Some(id.clone());
+        } else {
+            client.direct_server_name = Some(SERVER.into());
+        }
+        if self.tcp_only {
+            client.settings.paths = route::Paths::TcpTls;
+        }
+        Ok(client)
+    }
+
     async fn channel(&self) -> Result<Connection> {
         let (_, nonce) = PkceCodeChallenge::new_random_sha256();
         Ok(self
-            .route_config()
-            .await?
-            .connect(Credentials::new("reign-login", nonce.secret().as_bytes()))
+            .address_config()?
+            .connect(
+                self.server.address(),
+                Credentials::new("reign-login", nonce.secret().as_bytes()),
+            )
             .await?)
     }
     pub async fn begin(&self, scopes: &[&str]) -> Result<NativeLogin> {
@@ -327,12 +412,11 @@ impl NativeClient {
     }
     pub async fn connect(&self, tokens: &Tokens) -> Result<Connection> {
         Ok(self
-            .route_config()
-            .await?
-            .connect(Credentials::new(
-                "reign-access",
-                tokens.access_token().secret().as_bytes(),
-            ))
+            .address_config()?
+            .connect(
+                self.server.address(),
+                Credentials::new("reign-access", tokens.access_token().secret().as_bytes()),
+            )
             .await?)
     }
     pub async fn profile(&self, tokens: &Tokens) -> Result<Profile> {

@@ -101,6 +101,18 @@ enum Action {
         #[arg(long)]
         address: Option<std::net::SocketAddr>,
     },
+    /// 向已核验的设备公钥签发 Route 配置，标准输出重定向至配对文件
+    RouteInvite {
+        /// 可从客户端访问的直连地址，例如 route://edge.example.com:16888
+        #[arg(long)]
+        address: String,
+        /// 设备 X25519 公钥，使用无填充 Base64url
+        #[arg(long, allow_hyphen_values = true)]
+        device_public: String,
+        /// 最长 365 天，同时受当前证书剩余有效期限制
+        #[arg(long, default_value_t = 30)]
+        days: u16,
+    },
     /// 测试私有 S3 桶的写入、回读和删除
     StorageCheck,
     /// 检查配置和所有模块，不打开数据库
@@ -266,6 +278,11 @@ async fn main() -> Result<()> {
             println!("S3 写入、读取和删除均正常");
             Ok(())
         }
+        Action::RouteInvite {
+            address,
+            device_public,
+            days,
+        } => gateway::addresses::invite(&cfg, &db, &device_public, &address, days).await,
         Action::RouteInfo { address } => {
             let pin = gateway::fingerprint(&cfg, &db).await?;
             let endpoint = if let Some(address) = address {

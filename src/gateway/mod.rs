@@ -3,6 +3,7 @@
 
 //! Reign is the Route authentication and authorization host. All product data
 //! travels on Route connections. Only browser/OAuth control endpoints use HTTP.
+pub mod addresses;
 mod client;
 mod native;
 pub mod portal;
@@ -44,7 +45,7 @@ pub async fn fingerprint(cfg: &Config, db: &Db) -> Result<String> {
 impl Gateway {
     pub async fn bind(cfg: &Config, db: &Db) -> Result<(Self, Server, Server)> {
         let public = Authority::public(cfg, db).await?;
-        let mut identity = public.issue(&cfg.server_name(), false)?;
+        let mut identity = addresses::listener(cfg, db, &public).await?;
         // The last certificate is an untrusted pairing candidate until its
         // fingerprint is matched to the operator's independent copy.
         identity.chain.push(public.cert.clone());
