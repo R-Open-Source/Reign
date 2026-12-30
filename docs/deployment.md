@@ -65,7 +65,7 @@ REIGN_PUBLISHERS=替换为发布公钥
 
 | 配置 | 默认值及说明 |
 | --- | --- |
-| `REIGN_IMAGE` | `reign:0.5.0-pre.1` |
+| `REIGN_IMAGE` | 仓库 Compose 默认 `ghcr.io/r-open-source/reign:0.5.0-pre.1`，离线包默认 `reign:0.5.0-pre.1` |
 | `REIGN_DATABASE_URL` | 必填，或用 `REIGN_DATABASE_URL_FILE`。旧的 `REIGN_DATABASE` 已禁用 |
 | `REIGN_STATE_DIR` | 镜像内为 `/data`，持久保存卷标识、配置密钥、签名包、恢复点与工作区。原生运行也可在 `reign.toml` 配置 `state_dir` |
 | `REIGN_S3_ENDPOINT`、`REIGN_S3_BUCKET` | S3 根地址和预建桶名 |
@@ -83,14 +83,31 @@ REIGN_PUBLISHERS=替换为发布公钥
 
 服务包目录是可选的发布渠道。使用离线导入时，家里的 Reign 无需对外请求软件目录。应用数据、账号请求和管理操作到服务器均走 Route。
 
-### 导入和启动
+### 获取镜像
+
+**在线拉取**。在包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录中执行。当前仓库的 Compose 已固定版本。使用 `v0.5.0-pre.1` 标签或对应离线包的部署文件时，先在 `.env` 写入 `REIGN_IMAGE=ghcr.io/r-open-source/reign:0.5.0-pre.1`。
 
 ```sh
-# 在交付目录中核对文件。macOS 可用 shasum -a 256 -c SHA256SUMS
+docker compose pull reign
+docker compose config --images
+```
+
+[GHCR 镜像](https://github.com/R-Open-Source/Reign/pkgs/container/reign) 同时支持 `linux/amd64` 和 `linux/arm64`。`0.5.0-pre.1` 与 `v0.5.0-pre.1` 指向同一个多架构索引。只有显式指定 `REIGN_IMAGE=ghcr.io/r-open-source/reign:preview` 才会在拉取时跟随预览版本。需要锁定镜像内容时使用 `ghcr.io/r-open-source/reign@sha256:<多架构索引摘要>`。预发布不更新 `latest`。
+
+**离线导入**。解压对应架构的发行包后，使用包内的 `deploy/compose.yaml`。清除环境中指向其他镜像的 `REIGN_IMAGE` 覆盖项。
+
+```sh
 sha256sum -c SHA256SUMS
 cd deploy
 docker load -i ../reign-0.5.0-pre.1-linux-amd64.tar
 # ARM64 主机使用 ../reign-0.5.0-pre.1-linux-arm64.tar
+```
+
+### 首次启动
+
+在线和离线部署共用以下命令。迁移已有账号时请改按[离线迁移和恢复说明](recovery.md)操作。
+
+```sh
 docker compose config --quiet
 docker compose run --rm --no-deps --pull never reign check
 docker compose run --rm --no-deps --pull never reign init admin
@@ -101,7 +118,7 @@ docker compose exec reign /reign health
 docker compose ps
 ```
 
-两种镜像均标记为 `reign:0.5.0-pre.1`，同一台主机只导入所需架构。首次初始化请交互输入管理员密码，之后无需再运行 `init`。原生服务安装或更新在网页上完成。
+两种架构的离线镜像均标记为 `reign:0.5.0-pre.1`，同一台主机只导入所需架构。首次初始化请交互输入管理员密码，之后无需再运行 `init`。原生服务安装或更新在网页上完成。
 
 ### 连接自有应用
 
@@ -148,7 +165,7 @@ rustup target add wasm32-unknown-unknown
 REIGN_PACK="$PWD/target/release/reign-pack" python3 -B tests/services.py --browser
 
 docker compose -f compose.yaml -f compose.build.yaml build
-./scripts/test-image.sh reign:0.5.0-pre.1
+./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.0-pre.1
 ./scripts/package.sh
 ```
 
@@ -159,12 +176,18 @@ work=$(mktemp -d)
 REIGN_PACK="$PWD/target/release/reign-pack" python3 -B tests/services.py \
   --build-for linux-amd64 --program target/x86_64-unknown-linux-musl/release/relay-lab \
   --releases "$work"
-REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh reign:0.5.0-pre.1
+REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.0-pre.1
 ```
 
 在 ARM64 目标上把两个架构名换成 `linux-arm64` 和 `aarch64-unknown-linux-musl`。完成后删除这次创建的样例目录。镜像测试使用随机 Compose 项目名和独立卷，会核对端口、权限、OAuth、Route、服务安装、恢复及重建持久性。
 
 `scripts/package.sh` 依赖 Python 3 和支持目标平台的 Buildx 构建器，分别输出两个架构的 Docker 导入包。已有静态主程序时可直接放到 `dist/linux-amd64/reign` 和 `dist/linux-arm64/reign`，执行 `REIGN_SOURCE=prebuilt ./scripts/package.sh`。脚本检查架构、许可证、文件白名单和容器入口，并逐字节比对预构建程序。
+
+### 发布 GHCR 预览镜像
+
+先在 GitHub 的 Pre-release 草稿中上传两份 Linux `.tar.gz` 和校验表，再发布草稿。只有已发布、标记为 Pre-release 且标签符合 `v主.次.补丁-pre.序号` 的版本才会进入[镜像工作流](../.github/workflows/ghcr.yml)。补发已有版本可在 Actions 的 `Publish Reign preview to GHCR` 选择 `main`，输入已有预发布标签。
+
+工作流校验发行资产的 SHA-256、镜像内文件、架构和版本，复用原始压缩层、配置及两个平台的清单。若已发布的固定标签对应其他摘要，工作流会停止。补发旧版本不会回退 `preview`。首次创建包后检查 GitHub Packages 的可见性，再从未登录的环境验证拉取。
 
 ### 生成离线预发布包
 

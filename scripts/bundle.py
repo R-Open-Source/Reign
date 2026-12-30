@@ -86,6 +86,17 @@ def bundle(args, version, folder):
         copy(ROOT / "docker/rootfs/POSTGRES-NOTICES", folder / "POSTGRES-NOTICES")
         for name in ("compose.yaml", "reign.toml", "plugins/.gitkeep"):
             copy(ROOT / name, folder / "deploy" / name)
+        # Offline bundles load reign:<version> directly from the enclosed
+        # Docker archive. The repository's Compose file uses the GHCR tag.
+        compose = folder / "deploy/compose.yaml"
+        default = "${REIGN_IMAGE:-ghcr.io/r-open-source/reign:" + version + "}"
+        config = compose.read_text(encoding="utf-8")
+        if config.count(default) != 1:
+            raise ValueError("Compose image does not match the release version")
+        compose.write_text(
+            config.replace(default, "${REIGN_IMAGE:-reign:" + version + "}"),
+            encoding="utf-8",
+        )
         copy(args.dist / "preferences.wasm", folder / "preferences.wasm")
         copy(ROOT / "modules/preferences/preferences.toml", folder / "preferences.toml")
     hashes = []

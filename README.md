@@ -21,7 +21,17 @@ Reign 只发布 Route 的 `8788/tcp` 和 `8788/udp`。自有客户端在应用�
 
 ### 1. 准备镜像和客户端
 
-只需克隆 Reign。Cargo 和 Docker 会按目标平台自动下载 [Route-SDK v1.0.0-pre.2](https://github.com/R-Open-Source/Route-SDK/releases/tag/v1.0.0-pre.2) 的静态库，验证 Ed25519 签名清单和文件哈希后链接。无需 GitHub 令牌或私有 Route 仓库权限。断网构建见[缓存与离线用法](docs/route-sdk.md)。
+[GHCR 预发布镜像](https://github.com/R-Open-Source/Reign/pkgs/container/reign) 同时包含 Linux amd64 和 arm64，Docker 自动选择架构。仓库中的 `compose.yaml` 默认固定版本。准备好配置后可直接拉取。
+
+```sh
+docker pull ghcr.io/r-open-source/reign:0.5.0-pre.1
+# 使用本仓库的 Compose 时也可以直接执行
+docker compose pull reign
+```
+
+滚动预览使用 `ghcr.io/r-open-source/reign:preview`。升级前请阅读[部署和迁移说明](docs/deployment.md)。预发布不推送 `latest`。本次 `0.5.0-pre.1` 离线包的 Compose 可在 `.env` 设置 `REIGN_IMAGE=ghcr.io/r-open-source/reign:0.5.0-pre.1` 来切换到镜像仓库。
+
+**从源码构建**时只需克隆 Reign。Cargo 和 Docker 会按目标平台自动下载 [Route-SDK v1.0.0-pre.2](https://github.com/R-Open-Source/Route-SDK/releases/tag/v1.0.0-pre.2) 的静态库，验证 Ed25519 签名清单和文件哈希后链接。无需 GitHub 令牌或私有 Route 仓库权限。断网构建见[缓存与离线用法](docs/route-sdk.md)。
 
 ```sh
 git clone https://github.com/R-Open-Source/Reign.git
