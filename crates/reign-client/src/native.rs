@@ -5,6 +5,7 @@
 //! first yields an UNTRUSTED certificate. The application must compare its
 //! SHA-256 fingerprint with the one supplied by the server operator.
 use super::{B64, Profile, TokenResponse, Tokens};
+use crate::directory::{DirectoryOptions, OnlineDirectory};
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use oauth2::{PkceCodeChallenge, PkceCodeVerifier};
@@ -159,6 +160,7 @@ pub struct NativeClient {
     id: String,
     tcp_only: bool,
     pairing: Option<(AddressBook, String)>,
+    directory: Option<Arc<OnlineDirectory>>,
 }
 
 #[derive(Deserialize)]
@@ -169,6 +171,8 @@ struct PairingFile {
     ca_der: String,
     issuer_public: String,
     address: String,
+    #[serde(default)]
+    directory: Option<String>,
 }
 #[derive(Deserialize)]
 pub struct Permission {
@@ -217,7 +221,7 @@ async fn request<T: DeserializeOwned>(
 impl NativeClient {
     /// Import a device-bound invitation. Obtain the pairing pin independently
     /// from the operator. Supply the last accepted mark for this ID, then save
-    /// the returned mark before beginning login. No network access occurs here.
+    /// the returned mark before beginning login. Online IDs use the directory.
     /// By default, use the permanent ID. A supplied URI must match the file.
     pub async fn paired(
         file: &[u8],
@@ -226,6 +230,29 @@ impl NativeClient {
         previous: Option<&VersionMark>,
         client_id: &str,
         uri: Option<&str>,
+    ) -> Result<(Self, VersionMark)> {
+        Self::paired_with_directory(
+            file,
+            pin,
+            secret,
+            previous,
+            client_id,
+            uri,
+            DirectoryOptions::default(),
+        )
+        .await
+    }
+
+    /// Install a checkpoint store for automatic version persistence on new
+    /// connections. A legacy locator may only be supplied by a trusted host.
+    pub async fn paired_with_directory(
+        file: &[u8],
+        pin: &str,
+        secret: &[u8],
+        previous: Option<&VersionMark>,
+        client_id: &str,
+        uri: Option<&str>,
+        options: DirectoryOptions,
     ) -> Result<(Self, VersionMark)> {
         ensure!(
             file.len() <= 16384 && secret.len() == 32,
@@ -238,7 +265,8 @@ impl NativeClient {
         let offer: PairingFile =
             serde_json::from_slice(file).map_err(|_| anyhow::anyhow!("配对文件格式错误"))?;
         ensure!(
-            offer.format == 1 && offer.ca_der.len() <= 11000,
+            matches!((offer.format, &offer.directory), (1, None) | (2, Some(_)))
+                && offer.ca_der.len() <= 11000,
             "不支持的配对配置"
         );
         let ca = B64.decode(&offer.ca_der)?;
@@ -246,8 +274,18 @@ impl NativeClient {
             .decode(offer.issuer_public)?
             .try_into()
             .map_err(|_| anyhow::anyhow!("签发公钥无效"))?;
-        let expected = Sha256::new()
-            .chain_update(b"reign-route-v1\0")
+        let mut expected = Sha256::new();
+        if let Some(locator) = &offer.directory {
+            ensure!(
+                options.legacy_directory.is_none(),
+                "不能覆盖已绑定的目录地址"
+            );
+            expected.update(b"reign-route-v2\0");
+            expected.update(Sha256::digest(locator.as_bytes()));
+        } else {
+            expected.update(b"reign-route-v1\0");
+        }
+        let expected = expected
             .chain_update(Sha256::digest(&ca))
             .chain_update(issuer)
             .chain_update(offer.id.as_bytes())
@@ -257,6 +295,11 @@ impl NativeClient {
             "配对指纹不一致，已中止登录"
         );
         let stable = format!("route://id/{}", offer.id);
+        ensure!(
+            matches!(parse_address(&stable)?, AddressKind::Id { .. })
+                && matches!(parse_address(&offer.address)?, AddressKind::Encrypted),
+            "配对配置地址无效"
+        );
         let address = uri.unwrap_or(&stable);
         ensure!(
             address == stable || address == offer.address,
@@ -264,24 +307,52 @@ impl NativeClient {
         );
         let book = AddressBook::new().await?;
         book.trust_issuer(&issuer).await?;
-        book.add_device(secret).await?;
+        let device = book.add_device(secret).await?;
         if let Some(mark) = previous {
             ensure!(mark.id == offer.id, "设备已绑定其他入口");
             book.restore(mark).await?;
         }
-        let accepted = book.install(&offer.id, &offer.address).await?;
         let server = TrustedServer {
             address: address.to_owned(),
             sha256: fingerprint(&ca),
             ca_der: offer.ca_der,
         };
-        server.roots()?;
+        let roots = server.roots()?;
+        let locator = offer.directory.or(options.legacy_directory);
+        let directory = if let Some(uri) = locator {
+            ensure!(
+                address == stable,
+                "已启用目录，请使用永久 ID，不能改为固定或直连地址"
+            );
+            endpoint(&uri)?;
+            Some(Arc::new(OnlineDirectory {
+                uri,
+                roots,
+                device,
+                id: offer.id.clone(),
+                book: book.clone(),
+                checkpoint: options.checkpoint,
+            }))
+        } else {
+            None
+        };
+        let accepted = if let Some(dir) = &directory {
+            // Never reinstall the original (potentially expired) invitation
+            // over a newer record. Only verified directory replies are dialed.
+            dir.refresh()
+                .await
+                .context("无法验证在线目录中的设备配置")?
+                .1
+        } else {
+            book.install(&offer.id, &offer.address).await?
+        };
         Ok((
             Self {
                 server,
                 id: client_id.to_owned(),
                 tcp_only: false,
                 pairing: Some((book, offer.id)),
+                directory,
             },
             accepted,
         ))
@@ -333,6 +404,7 @@ impl NativeClient {
             id: client_id.into(),
             tcp_only: false,
             pairing: None,
+            directory: None,
         })
     }
     pub fn tcp_only(mut self, yes: bool) -> Self {
@@ -341,6 +413,9 @@ impl NativeClient {
     }
     pub fn server(&self) -> &TrustedServer {
         &self.server
+    }
+    pub fn online_directory(&self) -> Option<&str> {
+        self.directory.as_ref().map(|d| d.uri.as_str())
     }
     /// Structured socket compatibility for direct endpoints. Paired clients
     /// must use address_config to keep the ID and signed certificate constraints.
@@ -362,6 +437,9 @@ impl NativeClient {
         if let Some((book, id)) = &self.pairing {
             client.book = Some(book.clone());
             client.expected_id = Some(id.clone());
+            if let Some(dir) = &self.directory {
+                client.directory = Some(dir.clone());
+            }
         } else {
             client.direct_server_name = Some(SERVER.into());
         }

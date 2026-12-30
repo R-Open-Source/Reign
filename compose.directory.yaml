@@ -1,0 +1,9 @@
+# Opt in with docker compose -f compose.yaml -f compose.directory.yaml …
+services:
+  reign:
+    environment:
+      REIGN_ROUTE_DIRECTORY: "${REIGN_ROUTE_DIRECTORY:?请设置设备可达的固定 Route 目录地址}"
+      REIGN_DIRECTORY_BIND: "0.0.0.0:8790"
+      REIGN_ROUTE_PUBLIC: "${REIGN_ROUTE_PUBLIC:-route://${REIGN_ROUTE_PUBLIC_HOST:?请设置设备可达的业务主机}:${REIGN_ROUTE_PORT:-8788}}"
+    ports:
+      - "${REIGN_DIRECTORY_HOST:-127.0.0.1}:${REIGN_DIRECTORY_PORT:-8790}:8790/tcp"

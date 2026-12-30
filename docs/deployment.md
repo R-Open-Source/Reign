@@ -6,6 +6,7 @@
 
 | 入口 | 位置 | 使用方式 |
 | --- | --- | --- |
+| 在线可信目录（可选） | 独立的 `8790/tcp`，可改外部端口 | 通过原生 Route 查询设备密文，默认关闭 |
 | Route | Docker 主机的 `8788/udp` 和 `8788/tcp` | 客户端与本机入口通过 QUIC 或 TLS 1.3 加密 TCP 访问，统一端口 |
 | 账号和管理页面 | 使用浏览器的设备上，默认 `http://localhost:8780` | 仅监听本机回环。浏览器表单、OAuth 和签名包提交转换成受限的 Route 操作 |
 | 内部账号检查 | 容器内 `127.0.0.1:8780` | 容器健康检查使用，Compose 不映射 |
@@ -65,7 +66,7 @@ REIGN_PUBLISHERS=替换为发布公钥
 
 | 配置 | 默认值及说明 |
 | --- | --- |
-| `REIGN_IMAGE` | 仓库 Compose 默认 `ghcr.io/r-open-source/reign:0.5.0-pre.2`，离线包默认 `reign:0.5.0-pre.2` |
+| `REIGN_IMAGE` | 仓库 Compose 默认 `ghcr.io/r-open-source/reign:0.5.0-pre.3`，离线包默认 `reign:0.5.0-pre.3` |
 | `REIGN_DATABASE_URL` | 必填，或用 `REIGN_DATABASE_URL_FILE`。旧的 `REIGN_DATABASE` 已禁用 |
 | `REIGN_STATE_DIR` | 镜像内为 `/data`，持久保存卷标识、配置密钥、签名包、恢复点与工作区。原生运行也可在 `reign.toml` 配置 `state_dir` |
 | `REIGN_S3_ENDPOINT`、`REIGN_S3_BUCKET` | S3 根地址和预建桶名 |
@@ -85,22 +86,22 @@ REIGN_PUBLISHERS=替换为发布公钥
 
 ### 获取镜像
 
-**在线拉取**时在包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录中执行。仓库的 Compose 已固定 GHCR 版本。使用离线包内的部署文件时，先在 `.env` 写入 `REIGN_IMAGE=ghcr.io/r-open-source/reign:0.5.0-pre.2`。
+**在线拉取**时在包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录中执行。仓库的 Compose 已固定 GHCR 版本。使用离线包内的部署文件时，先在 `.env` 写入 `REIGN_IMAGE=ghcr.io/r-open-source/reign:0.5.0-pre.3`。
 
 ```sh
 docker compose pull reign
 docker compose config --images
 ```
 
-[GHCR 镜像](https://github.com/R-Open-Source/Reign/pkgs/container/reign) 同时支持 `linux/amd64` 和 `linux/arm64`。`0.5.0-pre.2` 与 `v0.5.0-pre.2` 指向同一个多架构索引。只有显式指定 `REIGN_IMAGE=ghcr.io/r-open-source/reign:preview` 才会在拉取时跟随预览版本。需要锁定镜像内容时使用 `ghcr.io/r-open-source/reign@sha256:<多架构索引摘要>`。预发布不更新 `latest`。
+[GHCR 镜像](https://github.com/R-Open-Source/Reign/pkgs/container/reign) 同时支持 `linux/amd64` 和 `linux/arm64`。`0.5.0-pre.3` 与 `v0.5.0-pre.3` 指向同一个多架构索引。只有显式指定 `REIGN_IMAGE=ghcr.io/r-open-source/reign:preview` 才会在拉取时跟随预览版本。需要锁定镜像内容时使用 `ghcr.io/r-open-source/reign@sha256:<多架构索引摘要>`。预发布不更新 `latest`。
 
 **离线导入**。解压对应架构的发行包后，使用包内的 `deploy/compose.yaml`。清除环境中指向其他镜像的 `REIGN_IMAGE` 覆盖项。
 
 ```sh
 sha256sum -c SHA256SUMS
 cd deploy
-docker load -i ../reign-0.5.0-pre.2-linux-amd64.tar
-# ARM64 主机使用 ../reign-0.5.0-pre.2-linux-arm64.tar
+docker load -i ../reign-0.5.0-pre.3-linux-amd64.tar
+# ARM64 主机使用 ../reign-0.5.0-pre.3-linux-arm64.tar
 ```
 
 ### 首次启动
@@ -118,7 +119,44 @@ docker compose exec reign /reign health
 docker compose ps
 ```
 
-两种架构的离线镜像均标记为 `reign:0.5.0-pre.2`，同一台主机只导入所需架构。首次初始化请交互输入管理员密码，之后无需再运行 `init`。原生服务安装或更新在网页上完成。
+两种架构的离线镜像均标记为 `reign:0.5.0-pre.3`，同一台主机只导入所需架构。首次初始化请交互输入管理员密码，之后无需再运行 `init`。原生服务安装或更新在网页上完成。
+
+### 在线可信目录
+
+适用于希望在更换业务域名、端口或叶证书后继续使用同一 `route://id/…` 的设备。目录由本实例提供，使用独立的 Route TCP + TLS 1.3 监听。默认 Compose 不启用。目录不依赖 HTTP 或中心服务，与发布软件包的 `REIGN_CATALOG_URL` 无关。
+
+先选一个**长期可达的目录地址**，例如 `route://dir.example.org:8790`。它对已配对设备可见。建议采用与业务入口分开的稳定域名，必要时用四层 TCP 透传。迁移主机时把目录 DNS 或转发目标也指向同一个已恢复的实例。保留原账号库、密钥、数据卷和 `REIGN_ISSUER`。若旧地址和目录都失联，单靠 ID 无法找到新机器。
+
+在既有部署的 `.env` 中设置以下变量。示例地址请替换为实际可达的域名和宿主机私网地址。目录和业务端口都应限定到需要访问的网络。下例的 `COMPOSE_FILE` 分隔符适用于 Linux 和 macOS。
+
+```dotenv
+COMPOSE_FILE=compose.yaml:compose.directory.yaml
+REIGN_ROUTE_HOST=192.168.1.50
+REIGN_ROUTE_PORT=16888
+REIGN_ROUTE_PUBLIC_HOST=edge.example.org
+REIGN_DIRECTORY_HOST=192.168.1.50
+REIGN_DIRECTORY_PORT=8790
+REIGN_ROUTE_DIRECTORY=route://dir.example.org:8790
+```
+
+`REIGN_ROUTE_PUBLIC_HOST` 只填主机，IPv6 字面量带方括号。Compose 用它与 `REIGN_ROUTE_PORT` 拼出业务入口。当公网端口与宿主机映射不同，改用完整的 `REIGN_ROUTE_PUBLIC=route://edge.example.org:26888`，它优先于主机设置。原生进程直接设置 `REIGN_ROUTE_PUBLIC`、`REIGN_ROUTE_DIRECTORY` 和 `REIGN_DIRECTORY_BIND`（默认 `127.0.0.1:8790`）。目录的外部地址必须与业务入口分开。
+
+```sh
+docker compose config --quiet
+docker compose up -d --wait reign
+docker compose exec -T reign /reign route-directory status
+```
+
+也可以不设置 `COMPOSE_FILE`，在每条命令中用 `docker compose -f compose.yaml -f compose.directory.yaml`。初次部署先按上节初始化，已有实例不要再次执行 `init`。按[设备配对流程](native-login.md#加密地址与永久-id)登记公钥并核验指纹。
+
+**切换入口**时，先使新目标可达。修改上面的业务主机或端口并执行 `docker compose up -d --wait reign`，服务启动后自动更新目录。仅外部映射变化时也可直接发布，无需重启。
+
+```sh
+docker compose exec -T reign /reign route-directory publish --address route://new.example.org:27888
+docker compose exec -T reign /reign route-directory status
+```
+
+`publish` 只更新目录，不负责分配端口、修改 DNS 或启动监听。相同部署配置下重启会保留人工发布的地址，更改部署配置中的实际业务 URI 后以新配置为准。管理员可用 `route-info` 核对实际发布的直连地址，请在可信终端运行。`status` 只显示永久 ID、修订号和登记数。
 
 ### 连接自有应用
 
@@ -165,7 +203,7 @@ rustup target add wasm32-unknown-unknown
 REIGN_PACK="$PWD/target/release/reign-pack" python3 -B tests/services.py --browser
 
 docker compose -f compose.yaml -f compose.build.yaml build
-./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.0-pre.2
+./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.0-pre.3
 ./scripts/package.sh
 ```
 
@@ -176,7 +214,7 @@ work=$(mktemp -d)
 REIGN_PACK="$PWD/target/release/reign-pack" python3 -B tests/services.py \
   --build-for linux-amd64 --program target/x86_64-unknown-linux-musl/release/relay-lab \
   --releases "$work"
-REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.0-pre.2
+REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.0-pre.3
 ```
 
 在 ARM64 目标上把两个架构名换成 `linux-arm64` 和 `aarch64-unknown-linux-musl`。完成后删除这次创建的样例目录。镜像测试使用随机 Compose 项目名和独立卷，会核对端口、权限、OAuth、Route、服务安装、恢复及重建持久性。

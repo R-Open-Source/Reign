@@ -91,7 +91,7 @@ def bundle(args, version, folder):
         )
         copy(image, folder / image.name)
         copy(ROOT / "docker/rootfs/POSTGRES-NOTICES", folder / "POSTGRES-NOTICES")
-        for name in ("compose.yaml", "reign.toml", "plugins/.gitkeep"):
+        for name in ("compose.yaml", "compose.directory.yaml", "reign.toml", "plugins/.gitkeep"):
             copy(ROOT / name, folder / "deploy" / name)
         # Offline bundles load reign:<version> directly from the enclosed
         # Docker archive. The repository's Compose file uses the GHCR tag.

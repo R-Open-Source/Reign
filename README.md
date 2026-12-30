@@ -2,11 +2,11 @@
 
 R Open Source 的统一账号与服务端框架。部署一个 Reign 容器，在「服务中心」安装、更新和停用各软件的服务端。每个软件仍在自己的仓库发版。安装新版本无需改 Compose、增加业务端口或重启 Reign。
 
-当前为预发布版 [0.5.0-pre.2](https://github.com/R-Open-Source/Reign/releases/tag/v0.5.0-pre.2)，使用 Rust、PostgreSQL、S3 和 Route/1。提供 Linux amd64 和 arm64 镜像构建。原生服务以受管进程运行，小型模块还可使用 Wasm。
+当前为预发布版 [0.5.0-pre.3](https://github.com/R-Open-Source/Reign/releases/tag/v0.5.0-pre.3)，使用 Rust、PostgreSQL、S3 和 Route/1。提供 Linux amd64 和 arm64 镜像构建。原生服务以受管进程运行，小型模块还可使用 Wasm。
 
 ## 私有部署
 
-Reign 默认只发布 Route 的 `8788/tcp` 和 `8788/udp`。自有客户端可以输入 `route://主机` 或 `route://主机:端口`，核对根证书指纹后直接登录。需要隐藏连接串中的主机和端口时，可以使用[设备配对](docs/native-login.md#加密地址与永久-id)，导入 `route://enc/v1/…` 并按 `route://id/…` 登录。管理设备通过 `reign-portal` 访问本机网页。无需公网域名、远程 Web 端口或 HTTPS 反向代理。
+Reign 默认只发布 Route 的 `8788/tcp` 和 `8788/udp`。自有客户端可以输入 `route://主机` 或 `route://主机:端口`，核对根证书指纹后直接登录。需要隐藏连接串中的主机和端口时，可以使用[设备配对](docs/native-login.md#加密地址与永久-id)，导入 `route://enc/v1/…` 并按 `route://id/…` 登录。启用[在线可信目录](docs/deployment.md#在线可信目录)后，只需配对一次。业务域名、端口或叶证书变更后，客户端下次连接时自动更新。管理设备通过 `reign-portal` 访问本机网页。无需公网域名、远程 Web 端口或 HTTPS 反向代理。
 
 ```text
 桌面端、移动端、CLI ────────── Route ──┐
@@ -24,12 +24,12 @@ Reign 默认只发布 Route 的 `8788/tcp` 和 `8788/udp`。自有客户端可�
 [GHCR 预发布镜像](https://github.com/R-Open-Source/Reign/pkgs/container/reign) 同时包含 Linux amd64 和 arm64，Docker 自动选择架构。仓库中的 `compose.yaml` 默认固定版本。准备好配置后可直接拉取。
 
 ```sh
-docker pull ghcr.io/r-open-source/reign:0.5.0-pre.2
+docker pull ghcr.io/r-open-source/reign:0.5.0-pre.3
 # 使用本仓库的 Compose 时也可以直接执行
 docker compose pull reign
 ```
 
-滚动预览使用 `ghcr.io/r-open-source/reign:preview`。升级前请阅读[部署和迁移说明](docs/deployment.md)。预发布不推送 `latest`。本次 `0.5.0-pre.2` 离线包的 Compose 可在 `.env` 设置 `REIGN_IMAGE=ghcr.io/r-open-source/reign:0.5.0-pre.2` 来切换到镜像仓库。
+滚动预览使用 `ghcr.io/r-open-source/reign:preview`。升级前请阅读[部署和迁移说明](docs/deployment.md)。预发布不推送 `latest`。本次 `0.5.0-pre.3` 离线包的 Compose 可在 `.env` 设置 `REIGN_IMAGE=ghcr.io/r-open-source/reign:0.5.0-pre.3` 来切换到镜像仓库。
 
 **从源码构建**时只需克隆 Reign。Cargo 和 Docker 会按目标平台自动下载 [Route-SDK v1.0.0-pre.3](https://github.com/R-Open-Source/Route-SDK/releases/tag/v1.0.0-pre.3) 的静态库，验证 Ed25519 签名清单和文件哈希后链接。无需 GitHub 令牌或私有 Route 仓库权限。断网构建见[缓存与离线用法](docs/route-sdk.md)。
 
@@ -44,7 +44,7 @@ docker compose -f compose.yaml -f compose.build.yaml build
 cargo build --release --locked -p reign-portal -p reign-client -p reign-package --bins
 ```
 
-使用[预发布下载](https://github.com/R-Open-Source/Reign/releases/tag/v0.5.0-pre.2)中的离线包时，解压后进入包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录，执行 `docker load -i ../reign-0.5.0-pre.2-linux-amd64.tar`，ARM64 主机换用 `arm64`。本机可使用与设备匹配的预编译工具。下文的 `./target/release/` 路径换成工具包的 `./bin/` 即可。
+使用[预发布下载](https://github.com/R-Open-Source/Reign/releases/tag/v0.5.0-pre.3)中的离线包时，解压后进入包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录，执行 `docker load -i ../reign-0.5.0-pre.3-linux-amd64.tar`，ARM64 主机换用 `arm64`。本机可使用与设备匹配的预编译工具。下文的 `./target/release/` 路径换成工具包的 `./bin/` 即可。
 
 ### 2. 启动一个实例
 

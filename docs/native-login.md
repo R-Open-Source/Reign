@@ -1,6 +1,6 @@
 # 自有客户端的 Route 原生登录
 
-适用于 Reign 与 reign-client `v0.5.0-pre.2`。Rift、Rime、Remote 可以把登录页直接画在自己的窗口里。登录、刷新、撤销、身份查询和业务调用全程使用 Route。无需浏览器、WebView、Portal、回调端口、HTTPS 地址或公开域名。
+适用于 Reign 与 reign-client `v0.5.0-pre.3`。Rift、Rime、Remote 可以把登录页直接画在自己的窗口里。登录、刷新、撤销、身份查询和业务调用全程使用 Route。无需浏览器、WebView、Portal、回调端口、HTTPS 地址或公开域名。
 
 ## 直连窗口交互
 
@@ -12,7 +12,7 @@
 
 ## 加密地址与永久 ID
 
-适合隐藏分发文件中的主机与端口。客户端持有自己的 X25519 私钥，管理员只接收设备公钥。签发配置中包含受保护的服务名、端口、有效期、配置版本与叶证书约束。永久 ID 只标识入口，账号登录和权限审批仍然必需。此版本使用离线配对文件，不依赖公共目录。更换主机、端口或证书后，重新签发并导入更新的文件，ID 可以沿用。网络中的目标 IP、端口及 DNS 信息仍可能可见。
+适合隐藏分发文件中的主机与端口。客户端持有自己的 X25519 私钥，管理员只接收设备公钥。签发配置中包含受保护的服务名、端口、有效期、配置版本与叶证书约束。永久 ID 只标识入口，账号登录和权限审批仍然必需。启用[在线可信目录](deployment.md#在线可信目录)后，首次配对一次，之后每次按 ID 新建连接时自动获取当前配置。离线模式只使用已导入的密文，更新时须重新签发并导入。网络中的目标 IP、端口及 DNS 信息仍可能可见。
 
 ### 1. 在客户端生成密钥
 
@@ -25,29 +25,57 @@ reign-client --generate-device-key ./reign-device.key
 
 ### 2. 在服务端签发
 
-先启动一次当前版本的服务。在可信终端中把 `DEVICE_PUBLIC` 设为上一步的公钥，使用客户端实际可达的直连地址。端口映射到其他端口时填映射后的值。
+先启动当前版本。在可信终端核对设备公钥并将它赋给 `DEVICE_PUBLIC`。启用目录后执行以下命令即可登记此设备并生成格式 2 的配置。
 
 ```sh
 umask 077
 docker compose exec -T reign /reign route-invite \
-  --device-public "$DEVICE_PUBLIC" --address route://edge.example.com:16888 \
-  --days 30 > device.route-pairing.json
+  --device-public "$DEVICE_PUBLIC" --days 30 > device.route-pairing.json
 ```
 
-标准输出只写配对 JSON。标准错误显示永久 ID、`Pairing SHA-256` 和到期时间。把配对文件交给该设备，通过另一个可信渠道核对完整的 64 位十六进制配对指纹。该指纹绑定根证书、签发公钥和 ID，与直连的根证书指纹用途不同。不要把未核验的指纹和任意文件一起自动导入。不要将标准错误重定向到配对文件。
+未开启目录时，在命令中补上 `--address route://edge.example.org:16888`，使用真实可达的直连地址。已开启目录时，显式加 `--offline --address route://edge.example.org:16888` 可为另一台设备签发格式 1 的离线文件，不会自动登记它或撤销已有登记。
+
+标准输出只写 JSON，标准错误显示永久 ID、`Pairing SHA-256` 和本次密文到期时间。把文件交给该设备，通过另一个可信渠道核对完整的 64 位十六进制配对指纹。它绑定根证书、签发公钥和 ID，格式 2 还绑定固定目录 URI。不要把未核验的指纹和任意文件一起自动导入。直连使用的根证书指纹不能替代配对指纹。
 
 ### 3. 使用永久 ID 登录
 
 ```sh
+# 首次导入，PAIRING_PIN 来自独立核验的配对指纹
 reign-client --pairing ./device.route-pairing.json \
   --device-key ./reign-device.key --fingerprint "$PAIRING_PIN" --verify
+
+# 以后使用签发输出中的真实 ID，或省略 --server 使用已绑定的 ID
+reign-client --device-key ./reign-device.key --server "route://id/$ENDPOINT_ID" --verify
 ```
 
-省略 `--server` 时从文件取得永久 ID，也可以传入与文件完全匹配的 `route://id/…` 或 `route://enc/v1/…`。不要把完整密文写进公开日志。CLI 在私钥旁原子保存 `.route-mark` 版本记录，并在下一次登录前恢复。不要删除或回退版本记录。移除设备时先撤销账号授权，再清理设备密钥和配对文件。
+CLI 在私钥旁原子保存 `.route-mark`，其中包括已核验的指纹、原始配对配置和接受过的最高版本，不保存解密后的业务地址。首次导入成功后无需保留外部 JSON。保留私钥和版本文件，在 Unix 上只允许当前用户读写。每个设备密钥只绑定一个入口。在线模式只接受原永久 ID，不能改用固定密文跳过目录。离线模式也可显式传入与文件完全匹配的加密地址。
 
-应用可使用 `NativeClient::paired(file, pin, secret, previous, client_id, uri).await`。返回客户端和 `VersionMark`，必须先把版本及配对文件保存在受保护的存储中，再调用 `begin`。后续连接使用 `connect` 或 `address_config`，不要把解密后的目标转成普通套接字而丢失签名约束。旧的 `route_config` 只对直连开放。
+**换域名或端口**时只需要管理员[更新业务入口](deployment.md#在线可信目录)。目录单独验证 TLS 服务身份，查询只发送设备公钥标识和入口 ID，不携带密码或账号令牌。客户端验签、解密并验证 ID、时效、版本和证书约束后才向业务服务发起认证。目录不可达、旧版本、错误密文或保存版本失败都会阻止新连接。已有长连接不会被强行切断，断线重连时重新解析，不会自动重放业务调用。
 
-服务端在账号库中保存独立的签发密钥、永久 ID 和公网监听证书。首次启动会自动增加 `route_public_entry` 表，已有账号和根证书保留。监听证书在有效期内跨重启复用。服务名变更或启动时剩余有效期不足一天时会更新证书，随后为设备重新签发配置。配对文件默认 30 天，最长 365 天，不能超过当前叶证书有效期。私有服务使用的独立证书和内部端口维持原有策略。
+### 已有离线配对升级
+
+沿用原设备私钥、配对文件和已保存的指纹。将第一条命令输出的公钥通过可信渠道交给管理员核对。无需重新签发或分发文件。
+
+```sh
+# 客户端
+reign-client --show-device-public ./reign-device.key
+
+# 管理员
+docker compose exec -T reign /reign route-directory grant --device-public "$DEVICE_PUBLIC"
+
+# 客户端只需执行一次，固定目录地址须单独核对
+reign-client --device-key ./reign-device.key --pairing ./device.route-pairing.json \
+  --directory route://dir.example.org:8790 --verify
+```
+
+旧版若尚未保存配对指纹，需加 `--fingerprint "$PAIRING_PIN"`。新版本已保存离线配置时可省略 `--pairing`。成功后只需私钥、相邻的版本文件和原永久 ID。原目录域名、信任根或签发密钥自身要更换时，需要重新建立可信引导。
+
+### 有效期、撤销与应用接入
+
+- 服务端在账号库中持久化入口 ID、签发密钥和业务叶证书。启用目录会增加 `route_directory`、`route_directory_devices` 两张表。设备登记只允许通过受信管理员命令完成。配置变化、叶证书轮换或密文有效期已过约三分之二时，下一次查询为该设备签发新版本。其他查询复用缓存密文。
+- `--days` 指单份密文有效期，默认 30 天，限 1 至 365 天，不能超过当前叶证书有效期。**在线登记持续到管理员撤销**。执行 `docker compose exec -T reign /reign route-directory revoke --device-public "$DEVICE_PUBLIC"` 停止后续查询。丢失设备还应撤销账号授权并关闭已有会话，已分发的离线密文不会被远程擦除。
+- 应用通过 `NativeClient::paired_with_directory(file, pin, secret, previous, client_id, uri, options).await` 建立客户端。启动时恢复原信任配置、设备密钥和最近的 `VersionMark`，先持久化返回的初始版本，再调用 `begin`。将 `DirectoryOptions.checkpoint` 设为实现了 `DirectoryCheckpoint` 的受保护存储，每次新连接认证前保存已验证的版本，拒绝回退和同版本冲突。仅在旧版迁移时填写 `legacy_directory`。`NativeClient::paired` 也支持格式 2，默认不代写应用的持久存储。
+- 业务使用 `connect` 或 `address_config`，复用连接上的流。保留预期 ID 和地址簿，勿将目标改写为普通套接字。旧的 `route_config` 仅支持直连。
 
 ## 注册与依赖
 
@@ -68,7 +96,7 @@ scopes = ["profile", "offline_access", "rime:read", "rime:write"]
 ```toml
 [dependencies]
 anyhow = "1"
-reign-client = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.0-pre.2", default-features = false }
+reign-client = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.0-pre.3", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

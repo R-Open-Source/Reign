@@ -1,9 +1,9 @@
 #!/bin/sh
 # Only use a fresh, isolated Compose project. The browser adapter is a client
-# on the test host. Reign publishes only the two transports of one Route port.
+# on the test host. The optional directory adds a separate Route TCP port.
 set -eu
 cd "$(dirname "$0")/.."
-export REIGN_IMAGE=${1:-reign:0.5.0-pre.2}
+export REIGN_IMAGE=${1:-reign:0.5.0-pre.3}
 docker image inspect "$REIGN_IMAGE" >/dev/null
 export REIGN_ROUTE_CHECK=${REIGN_ROUTE_CHECK:-"$PWD/target/debug/examples/route-check"}
 portal=${REIGN_PORTAL:-"$PWD/target/debug/reign-portal"}
@@ -23,6 +23,7 @@ project="reign-check-$(python3 -c 'import secrets; print(secrets.token_hex(8))')
 compose() {
     if [ -n "${overlay:-}" ]; then set -- -f "$overlay" "$@"; fi
     set -- -f "$tmp/infra.yaml" "$@"
+    if [ "${REIGN_TEST_DIRECTORY:-0}" = 1 ]; then set -- -f "$tmp/compose.directory.yaml" "$@"; fi
     if [ -n "${REIGN_TEST_OVERRIDE:-}" ]; then
         docker compose -p "$project" --project-directory "$tmp" -f "$tmp/compose.yaml" -f "$REIGN_TEST_OVERRIDE" "$@"
     else
@@ -64,7 +65,7 @@ start_adapter() {
 umask 077
 mkdir -p "$tmp/plugins"
 cp "$module" modules/preferences/preferences.toml "$tmp/plugins/"
-cp reign.toml compose.yaml "$tmp/"
+cp reign.toml compose.yaml compose.directory.yaml "$tmp/"
 # Keep all recovery drills in the disposable Compose project. Extra named
 # volumes inherit /data ownership from the unprivileged image.
 cat >> "$tmp/compose.yaml" <<'YAML'
@@ -86,6 +87,22 @@ PY
 )
 export REIGN_PORT=${ports% *} REIGN_ROUTE_PORT=${ports#* }
 export REIGN_ISSUER="http://localhost:$REIGN_PORT" REIGN_ROUTE_HOST=127.0.0.1
+if [ "${REIGN_TEST_DIRECTORY:-0}" = 1 ]; then
+    unset REIGN_ROUTE_PUBLIC
+    REIGN_DIRECTORY_PORT=$(python3 - <<'PY'
+import os, socket
+while True:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0))
+        port = str(sock.getsockname()[1])
+        if port not in (os.environ["REIGN_PORT"], os.environ["REIGN_ROUTE_PORT"]):
+            print(port)
+            break
+PY
+    )
+    export REIGN_DIRECTORY_PORT REIGN_DIRECTORY_HOST=127.0.0.1 REIGN_ROUTE_PUBLIC_HOST=127.0.0.1
+    export REIGN_ROUTE_DIRECTORY="route://127.0.0.1:$REIGN_DIRECTORY_PORT"
+fi
 export REIGN_PUBLISHERS= REIGN_CATALOG_URL= PYTHONDONTWRITEBYTECODE=1
 if [ -n "$packages" ]; then
     REIGN_PUBLISHERS=$(cat "$packages/publisher.pub")
@@ -163,9 +180,12 @@ fi
 compose up -d --no-deps --no-build --pull never --wait --wait-timeout 100 reign
 id=$(compose ps -q reign)
 docker inspect "$id" | python3 -c '
-import json,sys
+import json,os,sys
 c=json.load(sys.stdin)[0]
-assert set(c["NetworkSettings"]["Ports"]) == {"8788/tcp","8788/udp"}
+ports={"8788/tcp","8788/udp"}
+if os.getenv("REIGN_TEST_DIRECTORY") == "1":
+    ports.add("8790/tcp")
+assert set(c["NetworkSettings"]["Ports"]) == ports
 assert all(p[0]["HostIp"]=="127.0.0.1" for p in c["NetworkSettings"]["Ports"].values())
 assert c["Config"]["User"]=="10001:10001" and c["HostConfig"]["ReadonlyRootfs"]
 assert c["Config"]["Labels"]["org.opencontainers.image.licenses"]=="AGPL-3.0-only"
@@ -266,4 +286,23 @@ print("Fresh Docker volume recovery, administrator, portal, Wasm and audit OK")
 PY
 if [ -n "$packages" ]; then
     python3 -B tests/services.py --disposable-port "$REIGN_PORT" --reboot < "$tmp/password"
+fi
+if [ "${REIGN_TEST_DIRECTORY:-0}" = 1 ]; then
+    stop_adapter
+    entry=$(python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["format"]==2; print(d["id"])' <"$tmp/offer.json")
+    rm "$tmp/offer.json"
+    old_port=$REIGN_ROUTE_PORT
+    REIGN_ROUTE_PORT=$(python3 - <<'PY'
+import socket
+with socket.socket() as tcp, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+    tcp.bind(("127.0.0.1",0))
+    udp.bind(tcp.getsockname())
+    print(tcp.getsockname()[1])
+PY
+    )
+    test "$REIGN_ROUTE_PORT" != "$old_port"
+    compose up -d --no-deps --no-build --pull never --force-recreate --wait --wait-timeout 100 reign
+    "$client" --server "route://id/$entry" --device-key "$tmp/device.key" \
+        --username admin --approve --verify <"$tmp/password"
+    echo 'Permanent ID after restore and port migration without pairing file OK'
 fi

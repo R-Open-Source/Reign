@@ -35,9 +35,15 @@ impl Authority {
         Ok(store)
     }
     pub fn issue(&self, name: &str, client: bool) -> Result<Identity> {
+        self.issue_leaf(name, client, !client)
+    }
+    pub fn directory(&self) -> Result<Identity> {
+        self.issue_leaf("directory.route.invalid", false, false)
+    }
+    fn issue_leaf(&self, name: &str, client: bool, add_route_name: bool) -> Result<Identity> {
         let key = KeyPair::generate()?;
         let mut names = vec![name.to_owned()];
-        if !client && name != "route.reign.invalid" {
+        if add_route_name && name != "route.reign.invalid" {
             names.push("route.reign.invalid".into())
         }
         let mut p = CertificateParams::new(names)?;

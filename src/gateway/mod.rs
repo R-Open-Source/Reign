@@ -5,6 +5,7 @@
 //! travels on Route connections. Only browser/OAuth control endpoints use HTTP.
 pub mod addresses;
 mod client;
+pub mod directory;
 mod native;
 pub mod portal;
 mod proxy;
@@ -43,7 +44,7 @@ pub async fn fingerprint(cfg: &Config, db: &Db) -> Result<String> {
     ))
 }
 impl Gateway {
-    pub async fn bind(cfg: &Config, db: &Db) -> Result<(Self, Server, Server)> {
+    pub async fn bind(cfg: &Config, db: &Db) -> Result<(Self, Server, Server, Option<Server>)> {
         let public = Authority::public(cfg, db).await?;
         let mut identity = addresses::listener(cfg, db, &public).await?;
         // The last certificate is an untrusted pairing candidate until its
@@ -52,21 +53,26 @@ impl Gateway {
         let public_server = Server::bind(cfg.route_bind, ServerConfig::new(identity)).await?;
         let host = url::Url::parse(&cfg.issuer)?.host_str().unwrap().to_owned();
         let port = cfg.route_port.unwrap_or(public_server.local_addr().port());
+        // Browser metadata and startup logs keep the existing direct entry.
+        // An independently configured directory target belongs in envelopes only.
+        let endpoint = format!("route://{host}:{port}");
+        let published = cfg.route_public.as_deref().unwrap_or(&endpoint);
         let private = Authority::new(rcgen::KeyPair::generate()?, "Reign Local Services")?;
         let mut local_cfg = ServerConfig::new(private.issue("localhost", false)?);
         local_cfg.settings.paths = Paths::TcpTls;
         local_cfg.role = Role::Service;
         local_cfg.client_trust = Some(private.trust()?);
         let local = Server::bind(cfg.service_bind, local_cfg).await?;
+        let directory = directory::bind(cfg, db, &public, published).await?;
         let gateway = Self {
-            endpoint: format!("route://{host}:{port}"),
+            endpoint,
             public_ca: B64.encode(public.cert.as_ref()),
             private,
             internal_addr: local.local_addr(),
             pending: Arc::default(),
             healthy: AtomicBool::new(true),
         };
-        Ok((gateway, public_server, local))
+        Ok((gateway, public_server, local, directory))
     }
     pub fn healthy(&self) -> bool {
         self.healthy.load(Ordering::Acquire)

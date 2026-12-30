@@ -81,28 +81,39 @@ pub(super) async fn listener(cfg: &Config, db: &Db, ca: &Authority) -> Result<Id
     Ok(identity)
 }
 
-pub async fn invite(cfg: &Config, db: &Db, device: &str, target: &str, days: u16) -> Result<()> {
-    ensure!(
-        !std::io::stdout().is_terminal(),
-        "请将配对配置重定向到独立文件"
-    );
+pub(super) struct Signed {
+    pub id: String,
+    pub version: i64,
+    pub valid_until: i64,
+    pub issued: IssuedAddress,
+}
+
+pub(super) fn device_key(encoded: &str) -> Result<[u8; 32]> {
+    B64.decode(encoded)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("无效的设备公钥"))
+}
+
+pub(super) async fn lock(cfg: &Config, tx: &mut sqlx::PgConnection) -> Result<Vec<u8>> {
+    sqlx::query_scalar("SELECT ca_der FROM server_identity WHERE id=1 AND issuer=$1 FOR UPDATE")
+        .bind(&cfg.issuer)
+        .fetch_optional(tx)
+        .await?
+        .context("请先启动配置一致的 Reign 服务")
+}
+
+pub(super) async fn issue(
+    cfg: &Config,
+    tx: &mut sqlx::PgConnection,
+    public: &[u8; 32],
+    target: &str,
+    days: u16,
+) -> Result<Signed> {
     ensure!((1..=365).contains(&days), "地址有效期须为 1 至 365 天");
     ensure!(
         matches!(parse_address(target)?, AddressKind::Direct { .. }),
         "请提供直连 Route 地址"
     );
-    let public: [u8; 32] = B64
-        .decode(device)?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("无效的设备公钥"))?;
-    let mut tx = db.pool.begin().await?;
-    let root: Vec<u8> = sqlx::query_scalar(
-        "SELECT ca_der FROM server_identity WHERE id=1 AND issuer=$1 FOR UPDATE",
-    )
-    .bind(&cfg.issuer)
-    .fetch_optional(&mut *tx)
-    .await?
-    .context("请先启动配置一致的 Reign 服务")?;
     let now = chrono::Utc::now();
     let (id, version, expires, leaf, key): (String, i64, i64, Vec<u8>, Vec<u8>) = sqlx::query_as(
         "UPDATE route_public_entry SET version=GREATEST(version+1,$1)
@@ -126,19 +137,66 @@ pub async fn invite(cfg: &Config, db: &Db, device: &str, target: &str, days: u16
         expires_at: valid_until.try_into()?,
         leaf: &leaf,
     }
-    .issue(&key, &public)
+    .issue(&key, public)
     .await?;
-    // The out-of-band pin is stable across re-issuance and binds the root,
-    // issuer and ID. The actual leaf and location are inside the envelope.
-    let pin = Sha256::new()
-        .chain_update(b"reign-route-v1\0")
+
+    Ok(Signed {
+        id,
+        version,
+        valid_until,
+        issued,
+    })
+}
+
+pub async fn invite(
+    cfg: &Config,
+    db: &Db,
+    device: &str,
+    address: Option<&str>,
+    days: u16,
+    offline: bool,
+) -> Result<()> {
+    ensure!(
+        !std::io::stdout().is_terminal(),
+        "请将配对配置重定向到独立文件"
+    );
+    let public = device_key(device)?;
+    let mut tx = db.pool.begin().await?;
+    let root = lock(cfg, &mut tx).await?;
+    let directory = cfg.route_directory.as_deref().filter(|_| !offline);
+    let signed = if directory.is_some() {
+        super::directory::register(cfg, &mut tx, &public, address, days).await?
+    } else {
+        let target = address
+            .or(cfg.route_public.as_deref())
+            .context("离线签发请指定 --address")?;
+        issue(cfg, &mut tx, &public, target, days).await?
+    };
+    let Signed {
+        id,
+        valid_until,
+        issued,
+        ..
+    } = signed;
+    let mut pin = Sha256::new();
+    if let Some(uri) = directory {
+        pin.update(b"reign-route-v2\0");
+        pin.update(Sha256::digest(uri.as_bytes()));
+    } else {
+        pin.update(b"reign-route-v1\0");
+    }
+    let pin = pin
         .chain_update(Sha256::digest(&root))
         .chain_update(issued.issuer_public)
         .chain_update(id.as_bytes())
         .finalize();
     tx.commit().await?;
-    let offer = serde_json::json!({"format":1,"id":id,"ca_der":B64.encode(root),
+    let mut offer = serde_json::json!({"format":1,"id":id,"ca_der":B64.encode(root),
         "issuer_public":B64.encode(issued.issuer_public),"address":issued.address});
+    if let Some(uri) = directory {
+        offer["format"] = 2.into();
+        offer["directory"] = uri.into();
+    }
     println!("{offer}");
     eprintln!("route://id/{id}\nPairing SHA-256 {pin:x}\nExpires {valid_until}");
     Ok(())

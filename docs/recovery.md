@@ -1,6 +1,6 @@
 # 数据、日志和恢复操作手册
 
-适用于 Reign v0.5.0-pre.2。登录管理设备的 `reign-portal` 并使用管理员账号。日常操作在本机浏览器完成，远程连接沿用 Route。整卷恢复由持有数据卷的管理员在停服后执行。
+适用于 Reign v0.5.0-pre.3。登录管理设备的 `reign-portal` 并使用管理员账号。日常操作在本机浏览器完成，远程连接沿用 Route。整卷恢复由持有数据卷的管理员在停服后执行。
 
 ## 选择恢复方式
 
@@ -99,6 +99,8 @@ docker compose -p "$target" run --rm --no-deps --pull never -T \
 docker compose -p "$target" up -d --no-build --pull never --wait
 docker compose -p "$target" exec -T reign /reign health
 ```
+
+如果启用了[在线可信目录](deployment.md#在线可信目录)，同时恢复原账号库、密钥、目录监听和稳定域名。开放访问前核对备份之后新增或撤销的设备，重新执行所需的 `route-directory grant` 与 `revoke`。在时钟已同步的新实例上执行 `docker compose exec -T reign /reign route-directory publish --address "$CURRENT_ROUTE_URI" --refresh` 使旧缓存失效。客户端仍会拒绝低于本地已接受版本的记录，切勿删除其版本记录来绕过检查。
 
 重新签发管理入口。下面的地址仅适用于 Docker 与入口在同机、Route 映射为 8788 的部署。跨设备时用管理设备可达的私网地址和实际 Route 端口。
 

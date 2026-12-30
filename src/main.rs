@@ -105,13 +105,21 @@ enum Action {
     RouteInvite {
         /// 可从客户端访问的直连地址，例如 route://edge.example.com:16888
         #[arg(long)]
-        address: String,
+        address: Option<String>,
         /// 设备 X25519 公钥，使用无填充 Base64url
         #[arg(long, allow_hyphen_values = true)]
         device_public: String,
-        /// 最长 365 天，同时受当前证书剩余有效期限制
+        /// 单份配置的有效天数。在线设备在撤销前可以续签
         #[arg(long, default_value_t = 30)]
         days: u16,
+        /// 仅签发离线文件，不登记设备或启用目录查询
+        #[arg(long)]
+        offline: bool,
+    },
+    /// 管理在线入口目录的发布地址和已登记设备
+    RouteDirectory {
+        #[command(subcommand)]
+        command: gateway::directory::Command,
     },
     /// 测试私有 S3 桶的写入、回读和删除
     StorageCheck,
@@ -282,7 +290,12 @@ async fn main() -> Result<()> {
             address,
             device_public,
             days,
-        } => gateway::addresses::invite(&cfg, &db, &device_public, &address, days).await,
+            offline,
+        } => {
+            gateway::addresses::invite(&cfg, &db, &device_public, address.as_deref(), days, offline)
+                .await
+        }
+        Action::RouteDirectory { command } => gateway::directory::manage(&cfg, &db, command).await,
         Action::RouteInfo { address } => {
             let pin = gateway::fingerprint(&cfg, &db).await?;
             let endpoint = if let Some(address) = address {
@@ -293,6 +306,9 @@ async fn main() -> Result<()> {
                     "无效的 Route 连接地址"
                 );
                 address.to_string()
+            } else if let Some(uri) = gateway::directory::published(&cfg, &db).await? {
+                println!("{uri}\nSHA-256 {pin}");
+                return Ok(());
             } else {
                 let name = cfg.server_name();
                 let host = if name.contains(':') {
@@ -340,7 +356,7 @@ async fn serve(cfg: Config, db: Db, storage: String, mut guard: sqlx::PgConnecti
         !modules.keys().any(|id| managed.reserved(id)),
         "受管服务与 Wasm 模块 ID 冲突"
     );
-    let (gateway, public, private) = gateway::Gateway::bind(&cfg, &db).await?;
+    let (gateway, public, private, directory) = gateway::Gateway::bind(&cfg, &db).await?;
     let objects = objects::Objects::load(&db, &storage, &managed.root)?;
     objects.gc(true).await?;
     let logs = journal::Journal::open(&db, &managed.views()).await?;
@@ -380,6 +396,9 @@ async fn serve(cfg: Config, db: Db, storage: String, mut guard: sqlx::PgConnecti
     let router = account_router(state.clone());
     tokio::spawn(gateway::listen(state.clone(), public, false));
     tokio::spawn(gateway::listen(state.clone(), private, true));
+    if let Some(directory) = directory {
+        tokio::spawn(gateway::directory::listen(state.clone(), directory));
+    }
     let supervisor = tokio::spawn(manager::Manager::supervise(state.clone()));
     let db = state.db.clone();
     let objects = state.objects.clone();

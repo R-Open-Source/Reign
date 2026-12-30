@@ -24,6 +24,14 @@ pub struct Config {
     pub service_startup_seconds: u64,
     #[serde(default)]
     pub route_port: Option<u16>,
+    /// Public Route location. Independent of the immutable account issuer.
+    #[serde(default)]
+    pub route_public: Option<String>,
+    /// An explicitly provisioned, stable Route address for device lookups.
+    #[serde(default)]
+    pub route_directory: Option<String>,
+    #[serde(default)]
+    pub directory_bind: Option<SocketAddr>,
     #[serde(default)]
     pub publishers: Vec<String>,
     #[serde(default)]
@@ -97,6 +105,42 @@ impl Config {
         }
         if let Ok(v) = std::env::var("REIGN_ROUTE_PORT") {
             cfg.route_port = Some(v.parse()?);
+        }
+        for (name, field) in [
+            ("REIGN_ROUTE_PUBLIC", &mut cfg.route_public),
+            ("REIGN_ROUTE_DIRECTORY", &mut cfg.route_directory),
+        ] {
+            if let Ok(v) = std::env::var(name)
+                && !v.is_empty()
+            {
+                *field = Some(v);
+            }
+            if let Some(uri) = field.as_ref() {
+                ensure!(
+                    matches!(
+                        route::address::parse_address(uri),
+                        Ok(route::address::AddressKind::Direct { .. })
+                    ),
+                    "{name} 需要 Route 直连地址"
+                );
+            }
+        }
+        if let Ok(v) = std::env::var("REIGN_DIRECTORY_BIND")
+            && !v.is_empty()
+        {
+            cfg.directory_bind = Some(v.parse().context("REIGN_DIRECTORY_BIND 格式不正确")?);
+        }
+        if cfg.route_directory.is_some() {
+            let bind = *cfg.directory_bind.get_or_insert("127.0.0.1:8790".parse()?);
+            ensure!(
+                bind.port() != 0 && bind != cfg.route_bind && bind != cfg.service_bind,
+                "请为目录指定独立的固定监听端口"
+            );
+        } else {
+            ensure!(
+                cfg.directory_bind.is_none(),
+                "请同时设置 REIGN_ROUTE_DIRECTORY"
+            );
         }
         ensure!(
             cfg.service_bind.ip().is_loopback() && cfg.route_port != Some(0),

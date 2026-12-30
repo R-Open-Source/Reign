@@ -21,12 +21,18 @@ struct Options {
     /// 创建设备私钥文件，只输出交给管理员的公钥
     #[arg(long, exclusive = true)]
     generate_device_key: Option<PathBuf>,
+    /// 显示已有设备公钥，供管理员把旧版配对迁移到目录
+    #[arg(long, exclusive = true)]
+    show_device_public: Option<PathBuf>,
     /// 管理员签发的配对文件。默认使用文件对应的永久 ID
-    #[arg(long,requires_all=["device_key","fingerprint"],conflicts_with_all=["device","no_open","issuer"])]
+    #[arg(long,requires="device_key",conflicts_with_all=["device","no_open","issuer"])]
     pairing: Option<PathBuf>,
     /// 使用本地设备密钥，并在同目录保存已接受的版本
-    #[arg(long, requires = "pairing")]
+    #[arg(long, conflicts_with_all=["device","no_open","issuer"])]
     device_key: Option<PathBuf>,
+    /// 首次迁移旧版离线配对时，独立核实的固定目录入口
+    #[arg(long, requires = "device_key")]
+    directory: Option<String>,
     /// 独立核对的 SHA-256，直连时为根证书指纹，配对时为配对指纹
     #[arg(long)]
     fingerprint: Option<String>,
@@ -34,7 +40,7 @@ struct Options {
     #[arg(long)]
     username: Option<String>,
     /// 指定指纹和用户名后明确批准命令行所请求的权限
-    #[arg(long,requires_all=["fingerprint","username"])]
+    #[arg(long, requires = "username")]
     approve: bool,
     /// 只使用 Route TCP + TLS 1.3
     #[arg(long)]
@@ -60,6 +66,9 @@ async fn main() -> Result<()> {
     let args = Options::parse();
     if let Some(path) = &args.generate_device_key {
         return pairing::generate(path).await;
+    }
+    if let Some(path) = &args.show_device_public {
+        return pairing::show_public(path);
     }
 
     let mut scopes = vec!["profile"];
@@ -118,16 +127,21 @@ fn line(prompt: &str) -> Result<String> {
     Ok(s.trim_end_matches(['\r', '\n']).to_owned())
 }
 async fn direct(args: &Options, scopes: &[&str]) -> Result<()> {
-    let client = if let Some(file) = &args.pairing {
+    let client = if let Some(key) = &args.device_key {
         pairing::load(
-            file,
-            args.device_key.as_deref().context("缺少设备密钥")?,
-            args.fingerprint.as_deref().context("缺少配对指纹")?,
+            args.pairing.as_deref(),
+            key,
+            args.fingerprint.as_deref(),
             &args.client_id,
             args.server.as_deref(),
+            args.directory.as_deref(),
         )
         .await?
     } else {
+        ensure!(
+            !args.approve || args.fingerprint.is_some(),
+            "直连自动授权必须提供指纹"
+        );
         let address = args.server.as_deref().unwrap_or("route://localhost");
         let offer = NativeClient::discover(address).await?;
         eprintln!("{}  SHA-256 {}", address, offer.fingerprint());
