@@ -1,6 +1,8 @@
+mod connect;
 mod data;
 mod history;
 mod services;
+mod setup;
 mod views;
 pub use views::{consent, device_input, login_form, message};
 
@@ -24,6 +26,8 @@ const SESSION_AGE: u32 = 12 * 3600;
 
 pub fn router() -> Router<Shared> {
     Router::new()
+        .merge(connect::router())
+        .route("/admin/setup", get(setup::form).post(setup::create))
         .merge(services::router())
         .merge(data::router())
         .merge(history::router())
@@ -78,6 +82,7 @@ fn safe_next(next: &str) -> &str {
             "/oauth/authorize"
                 | "/device"
                 | "/admin/users"
+                | "/admin/connect"
                 | "/admin/modules"
                 | "/admin/services"
                 | "/admin/data"

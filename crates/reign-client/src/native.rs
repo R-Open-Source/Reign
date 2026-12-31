@@ -219,6 +219,56 @@ async fn request<T: DeserializeOwned>(
     serde_json::from_slice(&result).map_err(|_| anyhow::anyhow!("无效的 Reign 响应"))
 }
 impl NativeClient {
+    /// Accept a direct link after the user has confirmed the operator and
+    /// destination. Pass the existing trusted server when editing a profile.
+    /// A link can move the dial address, never replace a saved trust anchor.
+    /// Save server() only after begin() authenticates the live endpoint.
+    pub async fn from_server_link(
+        link: &crate::ServerLink,
+        client_id: &str,
+        previous: Option<&TrustedServer>,
+    ) -> Result<Self> {
+        let server = if let Some(saved) = previous {
+            endpoint(saved.address())?;
+            ensure!(
+                saved.fingerprint() == link.fingerprint(),
+                "链接与已信任的服务器指纹不同，请先独立核对服务器身份"
+            );
+            saved.with_address(link.address())?
+        } else {
+            Self::discover(link.address())
+                .await?
+                .verify(link.fingerprint())?
+        };
+        Self::new(server, client_id)
+    }
+
+    /// Import a device-specific QR obtained from a trusted administrator.
+    /// On a subsequent scan supply both the saved pairing pin and the latest
+    /// version mark. Persist the new mark, pin and pairing_file() together.
+    pub async fn from_device_link(
+        link: &crate::DeviceLink,
+        secret: &[u8],
+        previous: Option<(&str, &VersionMark)>,
+        client_id: &str,
+    ) -> Result<(Self, VersionMark)> {
+        if let Some((pin, mark)) = previous {
+            ensure!(
+                pin == link.fingerprint() && mark.id == link.id(),
+                "设备已绑定其他入口"
+            );
+        }
+        Self::paired(
+            link.pairing_file().as_bytes(),
+            link.fingerprint(),
+            secret,
+            previous.map(|(_, mark)| mark),
+            client_id,
+            None,
+        )
+        .await
+    }
+
     /// Import a device-bound invitation. Obtain the pairing pin independently
     /// from the operator. Supply the last accepted mark for this ID, then save
     /// the returned mark before beginning login. Online IDs use the directory.
@@ -274,24 +324,16 @@ impl NativeClient {
             .decode(offer.issuer_public)?
             .try_into()
             .map_err(|_| anyhow::anyhow!("签发公钥无效"))?;
-        let mut expected = Sha256::new();
-        if let Some(locator) = &offer.directory {
+        if offer.directory.is_some() {
             ensure!(
                 options.legacy_directory.is_none(),
                 "不能覆盖已绑定的目录地址"
             );
-            expected.update(b"reign-route-v2\0");
-            expected.update(Sha256::digest(locator.as_bytes()));
-        } else {
-            expected.update(b"reign-route-v1\0");
         }
-        let expected = expected
-            .chain_update(Sha256::digest(&ca))
-            .chain_update(issuer)
-            .chain_update(offer.id.as_bytes())
-            .finalize();
+        let expected =
+            reign_link::pairing_fingerprint(&ca, &issuer, &offer.id, offer.directory.as_deref());
         ensure!(
-            format!("{expected:x}").eq_ignore_ascii_case(pin.trim()),
+            expected.eq_ignore_ascii_case(pin.trim()),
             "配对指纹不一致，已中止登录"
         );
         let stable = format!("route://id/{}", offer.id);
@@ -581,6 +623,25 @@ impl NativeLogin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn link_cannot_replace_a_pin_or_convert_a_device_bound_identity() {
+        let link = crate::ServerLink::new("route://example.org", &"a".repeat(64)).unwrap();
+        let mut saved = TrustedServer {
+            address: link.address().into(),
+            sha256: "b".repeat(64),
+            ca_der: String::new(),
+        };
+        let failure = NativeClient::from_server_link(&link, "app", Some(&saved)).await;
+        assert!(failure.err().unwrap().to_string().contains("指纹不同"));
+        saved.address = "route://id/invalid".into();
+        saved.sha256 = link.fingerprint().into();
+        assert!(
+            NativeClient::from_server_link(&link, "app", Some(&saved))
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn endpoints_are_only_dial_addresses() {
         assert_eq!(

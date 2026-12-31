@@ -1,10 +1,85 @@
 # 自有客户端的 Route 原生登录
 
-适用于 Reign 与 reign-client `v0.5.0-pre.3`。Rift、Rime、Remote 可以把登录页直接画在自己的窗口里。登录、刷新、撤销、身份查询和业务调用全程使用 Route。无需浏览器、WebView、Portal、回调端口、HTTPS 地址或公开域名。
+适用于 Reign 与 reign-client `v0.5.1-pre.1`。Rift、Rime、Remote 可以把登录页直接画在自己的窗口里。登录、刷新、撤销、身份查询和业务调用全程使用 Route。无需浏览器、WebView、Portal、回调端口、HTTPS 地址或公开域名。
+
+## 扫码与粘贴链接
+
+Reign `0.5.1-pre.1` 在「连接客户端」提供两种二维码。管理员先保存至少一项公网或内网 Route 地址，切换网络后确认目标。二维码由 Reign 本机生成，可直接展示、下载 PNG 或复制完整链接。只分享给预期的接收者。旧客户端仍可展开「旧版客户端分开填写」分别复制地址和指纹。
+
+| 方式 | 手机或桌面端的操作 | 管理员的操作 | 链接中可见的信息 |
+|---|---|---|---|
+| 通用码 | 在应用内扫描，或粘贴管理员给出的完整链接 | 选择公网或内网后展示通用码 | 直连地址和根证书 SHA-256 指纹 |
+| 设备专属码 | 生成并妥善保存本机 X25519 密钥，提交公钥，再扫描专属码 | 核对从该设备取得的公钥，在对应网络下粘贴公钥，选择有效天数后签发 | Route 密文、入口 ID、签发公钥、公开根证书和配对指纹 |
+
+**扫码完成服务器配置，登录和业务授权仍需分别确认。** 两种码都不含账号、密码、设备私钥、Portal 密钥、业务授权或令牌。Rift 的连接库配对码、Rime 的书库同步授权和 Remote 的会话邀请各自独立。请保留免登录入口。未升级的产品仍需要手动核对指纹。
+
+### 客户端接入约定
+
+1. 手机的「添加服务器」提供扫码与粘贴，桌面端至少支持粘贴。完整保留 `#` 后的内容，扫描与粘贴都用 `ConnectionLink` 解析。不要用平台浏览器打开链接，不经过短链、网页跳转、在线制码服务或通用 URL 标准化。裸地址继续走下文的独立指纹核验。格式错误或含未知片段时明确报错，禁止截掉片段继续拨号。
+2. 链接本身不证明来源。只在已核验的管理页、管理员当面出示或另一个受信渠道取得时接受。摄像头读到内容或系统唤起应用时先展示目标地址或入口 ID，提示用户确认来源。对来源不明的码停止操作，通过独立渠道核对指纹。不得直接使用探测返回的指纹建立信任。
+3. 通用码的格式为 `route://主机:端口#sha256=<64 位十六进制根指纹>`。SDK 在本机剥离片段，使用 Route 运行库检查直连地址并补全默认端口 8788。新设备核对目标服务器的证书链。已有记录必须传入 `previous`，拒绝更换信任根。先调用 `begin` 验证服务器并展示授权，再保存 `TrustedServer`。只有用户确认后方可输入密码。
+4. 设备专属码用 `route://enc/v1/<密文>#reign-v1=<入口ID>.<签发公钥>.<根证书DER>&sha256=<配对指纹>`。公钥和证书采用无填充 Base64URL。配对指纹与格式 1 配对文件相同。原文最大 2300 字节，避免沿用仅支持短地址的输入框限制。设备密钥由 `reign_client::route::address::generate_device_key().await?` 生成，`device_public_key(&key.public)` 返回需要交付的 43 位公钥。仅本机保存 `key.secret`，不能上传或通过扫码传递。
+5. 收到专属码后使用对应私钥及上一次保存的配对指纹和 `VersionMark`。在同一设备密钥的互斥区中先验证，再将 `link.pairing_file()`、`link.fingerprint()`、新版本记录原子持久化，成功后才能开始登录。重启后用 `NativeClient::paired` 恢复。错误设备、错误签名、过期、版本回退、同版本冲突或保存失败时停止。已经使用在线目录的配置不得降级为专属离线码。
+6. 应用内先根据已有配置确定是新增还是更换服务器。不同信任根和密钥域使用独立记录。对已有设备不能通过缺省 `previous` 来绕过冲突。不要在日志、崩溃上报或分析事件中记录链接原文、设备私钥或登录内容。
+
+专属码按设备加密，签发后可由该设备在有效期内重新导入。默认 30 天，可选 1 至 365 天，最长受当前叶证书有效期限制。更换目标或叶证书后要重新签发。加密只隐藏链接内的主机和端口，实际连接对设备和网络仍可见。自动跟随迁移请继续使用下文的格式 2 配对文件和在线目录。
+
+```rust
+use reign_client::{ConnectionLink, NativeClient, TrustedServer, DeviceLink};
+use reign_client::route::address::VersionMark;
+
+// 在用户确认来源后调用。扫描和粘贴使用同一入口。
+fn parse_input(text: &str) -> anyhow::Result<ConnectionLink> {
+    text.trim().parse()
+}
+
+async fn direct(
+    link: &reign_client::ServerLink, client_id: &str, saved: Option<&TrustedServer>,
+) -> anyhow::Result<NativeClient> {
+    NativeClient::from_server_link(link, client_id, saved).await
+}
+
+async fn encrypted(
+    link: &DeviceLink, key: &[u8], prior: Option<(&str, &VersionMark)>, client_id: &str,
+) -> anyhow::Result<(NativeClient, VersionMark)> {
+    NativeClient::from_device_link(link, key, prior, client_id).await
+}
+```
+
+### 命令行验证
+
+在部署终端运行下方命令。`--format link` 输出完整链接，`--format png` 只向标准输出写入 PNG。省略 `--format` 保持原有输出。示例地址请换成客户端能访问的实际入口。
+
+```sh
+docker compose exec -T reign /reign route-info --address edge.example.org:8788 --format link
+docker compose exec -T reign /reign route-info --address edge.example.org:8788 --format png > server.png
+```
+
+专属码流程在客户端生成一次密钥，只把终端输出的公钥交给管理员。
+
+```sh
+umask 077
+reign-client --generate-device-key ./phone.key
+```
+
+管理员核对公钥后把它赋给 `DEVICE_PUBLIC`，在部署终端执行以下命令。每次执行都会签发新版本，网页可对同一份签发结果同时复制链接和保存 PNG。
+
+```sh
+docker compose exec -T reign /reign route-invite --offline --device-public "$DEVICE_PUBLIC" \
+  --address route://edge.example.org:8788 --days 30 --format png > phone.png
+```
+
+客户端按链接类型选一条命令。`REIGN_LINK` 和 `DEVICE_LINK` 分别代表从可信管理页获取的完整通用链接和设备专属链接。
+
+```sh
+reign-client --server "$REIGN_LINK" --verify
+reign-client --server "$DEVICE_LINK" --device-key ./phone.key --verify
+```
+
 
 ## 直连窗口交互
 
-1. 首次输入 **服务器**，例如 `route://192.168.1.50:8788`、`route://home.example` 或 `route://[fd00::50]:8788`。默认端口 8788。禁止用户名、密码、路径、查询串和片段。
+1. 手动填写裸地址时，首次输入 **服务器**，例如 `route://192.168.1.50:8788`、`route://home.example` 或 `route://[fd00::50]:8788`。默认端口 8788。禁止用户名、密码、路径、查询串和片段。
 2. 显示服务器地址与待核对的 SHA-256 指纹。管理员在可信终端执行 `docker compose exec -T reign /reign route-info --address 192.168.1.50:8788`，通过独立可信渠道交付指纹。第一次配对需要 TCP 可达。探测仅读取公开证书并终止握手。核对前不收集密码，不发送登录请求。禁止将服务器自己报出的指纹原样传给 `verify`。
 3. 保存核对过的 `TrustedServer`，再获取应用名称和请求的每一项权限。让用户输入账号、密码并选择「登录并授权」或「取消」。取消、错误指纹、证书变化或超时都要停止当前流程。不要自动切换到 Web 登录。保留产品自己的「暂不登录」和业务开关。
 4. 成功后显示账号。只在用户明确开启同步、远控等功能时申请对应权限，不能把登录当成设备授权。需要长期保持会话才申请 `offline_access`。应用退出后不保存密码。
@@ -96,7 +171,7 @@ scopes = ["profile", "offline_access", "rime:read", "rime:write"]
 ```toml
 [dependencies]
 anyhow = "1"
-reign-client = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.0-pre.3", default-features = false }
+reign-client = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.1-pre.1", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

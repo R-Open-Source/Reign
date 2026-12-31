@@ -1,0 +1,15 @@
+[package]
+name = "reign-link"
+description = "Strict server link format shared by Reign and its native login SDK"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+route.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
