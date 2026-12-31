@@ -63,6 +63,9 @@ jobs:
         run: |
           set -euo pipefail
           image="dist/reign-$VERSION-linux-$ARCH.tar"
+          # The default Docker driver on hosted runners cannot export type=docker.
+          docker buildx create --name reign-preview --driver docker-container --use --bootstrap
+          trap 'docker buildx rm reign-preview >/dev/null || true' EXIT
           docker buildx build --platform "linux/$ARCH" --build-arg SOURCE=prebuilt \
             --tag "reign:$VERSION" --provenance=false --output "type=docker,dest=$image" .
           python3 -B scripts/verify-image.py "$image" "$ARCH" "$VERSION" --binary "$BIN/reign"
