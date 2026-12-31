@@ -3,7 +3,7 @@
 # on the test host. The optional directory adds a separate Route TCP port.
 set -eu
 cd "$(dirname "$0")/.."
-export REIGN_IMAGE=${1:-reign:0.5.0-pre.3}
+export REIGN_IMAGE=${1:-reign:0.5.1-pre.1}
 docker image inspect "$REIGN_IMAGE" >/dev/null
 export REIGN_ROUTE_CHECK=${REIGN_ROUTE_CHECK:-"$PWD/target/debug/examples/route-check"}
 portal=${REIGN_PORTAL:-"$PWD/target/debug/reign-portal"}

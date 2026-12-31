@@ -14,6 +14,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 pub use directory::{DirectoryCheckpoint, DirectoryOptions};
 pub use native::{Consent, NativeClient, NativeLogin, PairingCandidate, Permission, TrustedServer};
 pub use oauth2::{TokenResponse, basic::BasicTokenResponse as Tokens};
+pub use reign_link::{ConnectionLink, DeviceLink, ServerLink, device_public_key};
 pub use route;
 use serde::Deserialize;
 

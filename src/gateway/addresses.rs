@@ -7,7 +7,6 @@ use super::{Authority, B64, Config, Db};
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use route::{Identity, Paths, PrivateKeyDer, address::*};
-use sha2::{Digest, Sha256};
 use std::io::IsTerminal;
 use zeroize::Zeroizing;
 
@@ -88,10 +87,28 @@ pub(super) struct Signed {
     pub issued: IssuedAddress,
 }
 
-pub(super) fn device_key(encoded: &str) -> Result<[u8; 32]> {
+pub(crate) fn device_key(encoded: &str) -> Result<[u8; 32]> {
     B64.decode(encoded)?
         .try_into()
         .map_err(|_| anyhow::anyhow!("无效的设备公钥"))
+}
+
+pub(crate) async fn device_link(
+    cfg: &Config,
+    tx: &mut sqlx::PgConnection,
+    public: &[u8; 32],
+    target: &str,
+    days: u16,
+) -> Result<(reign_link::DeviceLink, i64)> {
+    let root = lock(cfg, tx).await?;
+    let signed = issue(cfg, tx, public, target, days).await?;
+    let link = reign_link::DeviceLink::new(
+        &signed.issued.address,
+        &signed.id,
+        &signed.issued.issuer_public,
+        &root,
+    )?;
+    Ok((link, signed.valid_until))
 }
 
 pub(super) async fn lock(cfg: &Config, tx: &mut sqlx::PgConnection) -> Result<Vec<u8>> {
@@ -155,10 +172,15 @@ pub async fn invite(
     address: Option<&str>,
     days: u16,
     offline: bool,
+    format: crate::qr::Format,
 ) -> Result<()> {
     ensure!(
-        !std::io::stdout().is_terminal(),
+        format == crate::qr::Format::Link || !std::io::stdout().is_terminal(),
         "请将配对配置重定向到独立文件"
+    );
+    ensure!(
+        format == crate::qr::Format::Text || offline || cfg.route_directory.is_none(),
+        "专属二维码使用离线密文，请明确指定 --offline。在线目录继续使用配对文件。"
     );
     let public = device_key(device)?;
     let mut tx = db.pool.begin().await?;
@@ -178,18 +200,13 @@ pub async fn invite(
         issued,
         ..
     } = signed;
-    let mut pin = Sha256::new();
-    if let Some(uri) = directory {
-        pin.update(b"reign-route-v2\0");
-        pin.update(Sha256::digest(uri.as_bytes()));
-    } else {
-        pin.update(b"reign-route-v1\0");
+    let pin = reign_link::pairing_fingerprint(&root, &issued.issuer_public, &id, directory);
+    if format != crate::qr::Format::Text {
+        let link = reign_link::DeviceLink::new(&issued.address, &id, &issued.issuer_public, &root)?;
+        tx.commit().await?;
+        eprintln!("route://id/{id}\nPairing SHA-256 {pin}\nExpires {valid_until}");
+        return format.write_link(&link.to_string());
     }
-    let pin = pin
-        .chain_update(Sha256::digest(&root))
-        .chain_update(issued.issuer_public)
-        .chain_update(id.as_bytes())
-        .finalize();
     tx.commit().await?;
     let mut offer = serde_json::json!({"format":1,"id":id,"ca_der":B64.encode(root),
         "issuer_public":B64.encode(issued.issuer_public),"address":issued.address});
@@ -198,6 +215,6 @@ pub async fn invite(
         offer["directory"] = uri.into();
     }
     println!("{offer}");
-    eprintln!("route://id/{id}\nPairing SHA-256 {pin:x}\nExpires {valid_until}");
+    eprintln!("route://id/{id}\nPairing SHA-256 {pin}\nExpires {valid_until}");
     Ok(())
 }

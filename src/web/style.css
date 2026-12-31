@@ -252,3 +252,76 @@ nav a, .wrap .quiet { white-space: nowrap }
   .log-entry dl { grid-template-columns: minmax(0,1fr) }
   .log-entry dd + dt { margin-top: 4px }
 }
+
+/* The same small receipt can be scanned or copied. Keep its quiet zone white. */
+.setup-form { gap: 14px }
+.setup-form .code-help { margin-top: -6px }
+.code-help summary, .legacy-pin summary { color: var(--blue); font-size: .91rem }
+.code-help code { display: block; margin-top: 6px; user-select: all }
+.setup-form .code-help p, .entry-settings p, .device-issue p { font-size: .92rem }
+.server-sheet, .pair-result {
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 24px 28px 26px;
+}
+.pair-heading, .networks, .copy-line, .recipient {
+  display: flex; align-items: center; gap: 10px;
+}
+.pair-heading { justify-content: space-between; flex-wrap: wrap; margin-bottom: 16px }
+.networks { gap: 3px; padding: 3px; border-radius: 9px; background: #eef3fb }
+.networks a {
+  color: #385679; font-size: .92rem; padding: 7px 18px; border-radius: 7px; font-weight: 600;
+}
+.networks a[aria-current=page] { color: white; background: var(--blue) }
+.connect-layout { display: grid; grid-template-columns: minmax(184px, 30%) minmax(0, 1fr); gap: 6%; align-items: center }
+.server-qr { margin: 0; text-align: center }
+.server-qr img { display: block; width: 100%; height: auto; image-rendering: pixelated }
+.server-qr a { display: inline-block; padding: 8px 10px; font-size: .92rem; font-weight: 600 }
+.connect-info h3 {
+  margin: 0 0 8px;
+  font-size: clamp(1.05rem, 2.3vw, 1.3rem);
+  line-height: 1.4; color: #123d80; font-weight: 650;
+}
+.connect-info p, .pair-heading p { font-size: .93rem }
+.entry-copy { margin-top: 17px }
+.copy-line { margin-top: 6px }
+.copy-line input { margin: 0; min-width: 0; height: 42px; font-family: ui-monospace, monospace; font-size: .92rem }
+.copy-line button { min-width: 84px; padding: 7px 12px; color: var(--blue); background: #f0f5ff; border-color: #c9dafe }
+.mini-note, .connect-info .mini-note { margin-top: 10px; font-size: .86rem; line-height: 1.6 }
+.legacy-pin { margin-top: 15px }
+.device-issue { margin: 32px 0 }
+.device-issue p, .entry-settings p { margin: 8px 0 16px }
+.device-issue form { display: grid; grid-template-columns: minmax(0,1fr) 104px auto; align-items: end; gap: 13px }
+.device-issue input { height: 46px }
+.device-issue button { min-height: 46px }
+.entry-settings { padding: 17px 24px }
+.entry-settings summary { font-size: 1rem }
+.entry-settings form { gap: 16px }
+.entry-settings button { justify-self: start }
+.pair-result .server-qr { width: min(100%, 522px); margin: 0 auto }
+.scan-note { text-align: center; margin: 6px 0 22px }
+.recipient { border-top: 1px solid var(--line); padding-top: 18px; flex-wrap: wrap }
+.recipient code { user-select: all }
+.recipient span { font-weight: 600; font-size: .93rem }
+.pair-result .mini-note { margin-top: 20px }
+@media (min-width: 961px) {
+  .wrap { width: min(100% - 48px, 1090px); gap: 26px }
+  .wrap nav { flex: 1; justify-content: space-between; gap: 12px }
+}
+@media (max-width: 740px) {
+  .server-sheet, .pair-result, .entry-settings { padding: 18px }
+  .connect-layout { grid-template-columns: minmax(0,1fr); gap: 12px }
+  .server-sheet .server-qr { width: min(100%, 244px); margin: 0 auto }
+  .pair-heading { margin-bottom: 8px }
+  .pair-heading h2 { font-size: 1rem }
+  .networks a { padding: 6px 12px }
+  .device-issue form { grid-template-columns: 100px minmax(0,1fr) }
+  .device-issue label:first-of-type { grid-column: 1 / -1 }
+  .copy-line { gap: 6px }
+  .copy-line button { min-width: 72px }
+  .entry-settings button { width: 100% }
+}
+@media (max-width: 370px) {
+  .wrap nav { grid-template-columns: repeat(3, minmax(max-content, 1fr)) }
+}

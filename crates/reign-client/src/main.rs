@@ -5,7 +5,7 @@ mod pairing;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use reign_client::NativeClient;
+use reign_client::{NativeClient, ServerLink};
 use reign_client::{ReignClient, TokenResponse};
 use std::{
     io::{self, IsTerminal, Write},
@@ -15,7 +15,7 @@ use std::{
 #[derive(Parser)]
 #[command(version, about)]
 struct Options {
-    /// Route 服务地址。默认直接登录，不启动浏览器
+    /// Route 地址或管理员提供的完整服务器链接。设备专属码同时指定 --device-key
     #[arg(long,conflicts_with_all=["device","no_open"])]
     server: Option<String>,
     /// 创建设备私钥文件，只输出交给管理员的公钥
@@ -127,6 +127,7 @@ fn line(prompt: &str) -> Result<String> {
     Ok(s.trim_end_matches(['\r', '\n']).to_owned())
 }
 async fn direct(args: &Options, scopes: &[&str]) -> Result<()> {
+    let address = args.server.as_deref().unwrap_or("route://localhost");
     let client = if let Some(key) = &args.device_key {
         pairing::load(
             args.pairing.as_deref(),
@@ -137,12 +138,25 @@ async fn direct(args: &Options, scopes: &[&str]) -> Result<()> {
             args.directory.as_deref(),
         )
         .await?
+    } else if address.contains('#') {
+        ensure!(
+            !address.starts_with("route://enc/"),
+            "设备专属链接需要原设备的 --device-key"
+        );
+        let link = address.parse::<ServerLink>()?;
+        if let Some(explicit) = &args.fingerprint {
+            ensure!(
+                explicit.trim().eq_ignore_ascii_case(link.fingerprint()),
+                "命令行指纹与服务器链接不匹配"
+            );
+        }
+        eprintln!("{}  SHA-256 {}", link.address(), link.fingerprint());
+        NativeClient::from_server_link(&link, &args.client_id, None).await?
     } else {
         ensure!(
             !args.approve || args.fingerprint.is_some(),
             "直连自动授权必须提供指纹"
         );
-        let address = args.server.as_deref().unwrap_or("route://localhost");
         let offer = NativeClient::discover(address).await?;
         eprintln!("{}  SHA-256 {}", address, offer.fingerprint());
         let trusted = match args.fingerprint.as_deref() {

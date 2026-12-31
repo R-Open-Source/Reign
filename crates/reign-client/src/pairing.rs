@@ -162,7 +162,25 @@ pub async fn load(
     path.push(".route-mark");
     let path = PathBuf::from(path);
     let previous = read_saved(&path)?;
-    let pin = pin
+    let link = uri
+        .filter(|s| s.contains('#'))
+        .map(str::parse::<reign_client::DeviceLink>)
+        .transpose()?;
+    if let Some(link) = &link {
+        ensure!(
+            file.is_none() && legacy_directory.is_none(),
+            "设备专属链接不能与配对文件或目录参数混用"
+        );
+        ensure!(
+            pin.is_none_or(|p| p.trim().eq_ignore_ascii_case(link.fingerprint())),
+            "指定的配对指纹与设备链接不符"
+        );
+    }
+    let uri = uri.filter(|_| link.is_none());
+    let pin = link
+        .as_ref()
+        .map(|l| l.fingerprint())
+        .or(pin)
         .or_else(|| previous.as_ref().map(|p| p.pin.as_str()))
         .context("首次配对需要独立核验的指纹")?
         .trim();
@@ -176,7 +194,13 @@ pub async fn load(
         ensure!(old == new, "不能替换已保存的目录入口");
     }
     let legacy_directory = legacy_directory.or(saved_directory).map(str::to_owned);
-    let offer = if let Some(file) = file {
+    let offer = if let Some(link) = &link {
+        ensure!(
+            saved_directory.is_none(),
+            "已启用在线目录的设备不能改用离线链接"
+        );
+        link.pairing_file()
+    } else if let Some(file) = file {
         let mut data = String::new();
         File::open(file)?.take(16_385).read_to_string(&mut data)?;
         data
@@ -197,16 +221,26 @@ pub async fn load(
         legacy_directory,
         checkpoint: Some(disk.clone()),
     };
-    let (client, mark) = NativeClient::paired_with_directory(
-        disk.offer.as_bytes(),
-        pin,
-        &secret[..],
-        previous.as_ref().map(|p| &p.mark),
-        client_id,
-        uri,
-        options,
-    )
-    .await?;
+    let (client, mark) = if let Some(link) = &link {
+        NativeClient::from_device_link(
+            link,
+            &secret[..],
+            previous.as_ref().map(|p| (p.pin.as_str(), &p.mark)),
+            client_id,
+        )
+        .await?
+    } else {
+        NativeClient::paired_with_directory(
+            disk.offer.as_bytes(),
+            pin,
+            &secret[..],
+            previous.as_ref().map(|p| &p.mark),
+            client_id,
+            uri,
+            options,
+        )
+        .await?
+    };
     disk.persist(mark)?;
     drop(input);
     Ok(client)

@@ -14,6 +14,8 @@ mod modules;
 mod oauth;
 mod objects;
 mod postgres;
+mod qr;
+mod setup;
 mod web;
 
 use anyhow::{Result, ensure};
@@ -60,6 +62,8 @@ enum Action {
         #[arg(default_value = "admin")]
         username: String,
     },
+    /// 为尚未初始化的实例签发一次性网页设置码，15 分钟有效
+    SetupCode,
     /// 重置已有用户的密码并注销全部登录
     ResetPassword { username: String },
     /// 为本地浏览器创建设备入口，输出须写入私有文件
@@ -99,7 +103,10 @@ enum Action {
     RouteInfo {
         /// 提供给局域网客户端的实际地址，例如 192.168.1.10:8788
         #[arg(long)]
-        address: Option<std::net::SocketAddr>,
+        address: Option<String>,
+        /// text 保留分项输出，link 为完整链接，png 输出二维码文件
+        #[arg(long, value_enum, default_value_t = qr::Format::Text)]
+        format: qr::Format,
     },
     /// 向已核验的设备公钥签发 Route 配置，标准输出重定向至配对文件
     RouteInvite {
@@ -115,6 +122,9 @@ enum Action {
         /// 仅签发离线文件，不登记设备或启用目录查询
         #[arg(long)]
         offline: bool,
+        /// link 和 png 仅用于设备专属的离线配对，默认输出原有 JSON 配置
+        #[arg(long, value_enum, default_value_t = qr::Format::Text)]
+        format: qr::Format,
     },
     /// 管理在线入口目录的发布地址和已登记设备
     RouteDirectory {
@@ -145,6 +155,7 @@ struct App {
     password_slots: Arc<Semaphore>,
     module_slots: Arc<Semaphore>,
     portal_upload: Semaphore,
+    setup_pending: std::sync::atomic::AtomicBool,
     native_slots: Arc<Semaphore>,
     reload_slot: Semaphore,
 }
@@ -230,23 +241,12 @@ async fn main() -> Result<()> {
     let guard = db.guard(exclusive, serving).await?;
     match &args.action {
         Action::Init { username } => {
-            ensure!(
-                valid_username(username),
-                "用户名需为 3 至 48 位英文字母、数字、点、横线或下划线"
-            );
-            archive::fresh(&cfg, &db).await?;
-            let hash = password_hash(&read_password()?).map_err(cli_error)?;
-            db.secure().await?;
-            let volume = secret();
-            let mut tx = db.pool.begin().await?;
-            Db::initialize(&mut tx, &volume, &secret()).await?;
-            sqlx::query("INSERT INTO users(id,username,display_name,password_hash,admin) VALUES($1,$2,$2,$3,true)")
-                 .bind(secret()).bind(username).bind(hash).execute(&mut *tx).await?;
-            audit::record(&mut tx, "cli", "reign", "account.init", "success", username).await?;
-            archive::mark_volume(&cfg, &volume)?;
-            tx.commit().await?;
-            println!("账号 {username} 已更新");
+            setup::initialize(&cfg, &db, Some(username)).await?;
+            println!("已创建管理员 {username}");
             return Ok(());
+        }
+        Action::Serve if !cfg.state_dir.join("volume.id").try_exists()? && db.empty().await? => {
+            setup::initialize(&cfg, &db, None).await?;
         }
         Action::Restore { input } => return archive::restore(&cfg, &db, input).await,
         Action::ImportLegacy { input } => return archive::legacy::import(&cfg, &db, input).await,
@@ -254,7 +254,11 @@ async fn main() -> Result<()> {
     }
     let storage = db.check_volume(&cfg).await?;
     match args.action {
-        Action::Backup { output } => archive::backup(&cfg, &db, &storage, &output).await,
+        Action::SetupCode => setup::issue_code(&db).await,
+        Action::Backup { output } => {
+            ensure!(!setup::pending(&db).await?, "请先完成管理员设置再备份");
+            archive::backup(&cfg, &db, &storage, &output).await
+        }
         Action::ResetPassword { username } => {
             ensure!(valid_username(&username), "无效用户名");
             let hash = password_hash(&read_password()?).map_err(cli_error)?;
@@ -291,24 +295,31 @@ async fn main() -> Result<()> {
             device_public,
             days,
             offline,
+            format,
         } => {
-            gateway::addresses::invite(&cfg, &db, &device_public, address.as_deref(), days, offline)
-                .await
+            gateway::addresses::invite(
+                &cfg,
+                &db,
+                &device_public,
+                address.as_deref(),
+                days,
+                offline,
+                format,
+            )
+            .await
         }
         Action::RouteDirectory { command } => gateway::directory::manage(&cfg, &db, command).await,
-        Action::RouteInfo { address } => {
+        Action::RouteInfo { address, format } => {
             let pin = gateway::fingerprint(&cfg, &db).await?;
             let endpoint = if let Some(address) = address {
-                ensure!(
-                    address.port() != 0
-                        && !address.ip().is_unspecified()
-                        && !address.ip().is_multicast(),
-                    "无效的 Route 连接地址"
-                );
-                address.to_string()
+                let raw = if address.starts_with("route://") {
+                    address
+                } else {
+                    format!("route://{address}")
+                };
+                reign_link::direct_address(&raw)?
             } else if let Some(uri) = gateway::directory::published(&cfg, &db).await? {
-                println!("{uri}\nSHA-256 {pin}");
-                return Ok(());
+                uri
             } else {
                 let name = cfg.server_name();
                 let host = if name.contains(':') {
@@ -316,10 +327,17 @@ async fn main() -> Result<()> {
                 } else {
                     name
                 };
-                format!("{host}:{}", cfg.route_port.unwrap_or(cfg.route_bind.port()))
+                format!(
+                    "route://{host}:{}",
+                    cfg.route_port.unwrap_or(cfg.route_bind.port())
+                )
             };
-            println!("route://{endpoint}\nSHA-256 {pin}");
-            Ok(())
+            if format == qr::Format::Text {
+                println!("{endpoint}\nSHA-256 {pin}");
+                Ok(())
+            } else {
+                format.write_link(&reign_link::ServerLink::new(&endpoint, &pin)?.to_string())
+            }
         }
         Action::PortalCreate {
             name,
@@ -361,6 +379,10 @@ async fn serve(cfg: Config, db: Db, storage: String, mut guard: sqlx::PgConnecti
     objects.gc(true).await?;
     let logs = journal::Journal::open(&db, &managed.views()).await?;
     logs.send(journal::Origin::host().line("host", reign_package::Level::Info, "Reign 已启动"));
+    let pending = setup::prepare(&db).await?;
+    if pending {
+        println!("首次使用请运行 reign setup-code，在管理入口创建首位管理员。");
+    }
     let state = Arc::new(App {
         objects,
         logs,
@@ -375,6 +397,7 @@ async fn serve(cfg: Config, db: Db, storage: String, mut guard: sqlx::PgConnecti
         password_slots: Arc::new(Semaphore::new(4)),
         module_slots: Arc::new(Semaphore::new(8)),
         portal_upload: Semaphore::new(1),
+        setup_pending: pending.into(),
         native_slots: Arc::new(Semaphore::new(64)),
         reload_slot: Semaphore::new(1),
     });
@@ -485,7 +508,17 @@ async fn security(State(app): State<Shared>, req: Request, next: Next) -> Respon
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let mut res = next.run(req).await;
+    let path = req.uri().path();
+    let connect_page = matches!(path, "/admin/connect" | "/admin/connect/invite");
+    let show_setup = app.setup_pending.load(std::sync::atomic::Ordering::Acquire)
+        && req.method() == axum::http::Method::GET
+        && (matches!(path, "/" | "/login")
+            || (path.starts_with("/admin/") && path != "/admin/setup"));
+    let mut res = if show_setup {
+        axum::response::Redirect::to("/admin/setup").into_response()
+    } else {
+        next.run(req).await
+    };
     let headers = res.headers_mut();
     for (name, value) in [
         ("cache-control", "no-store"),
@@ -495,7 +528,11 @@ async fn security(State(app): State<Shared>, req: Request, next: Next) -> Respon
         ("x-frame-options", "DENY"),
         (
             "content-security-policy",
-            "default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+            if connect_page {
+                "default-src 'none'; style-src 'self'; img-src 'self' data:; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+            } else {
+                "default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+            },
         ),
     ] {
         headers.insert(name, HeaderValue::from_static(value));
