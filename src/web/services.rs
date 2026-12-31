@@ -267,6 +267,10 @@ fn review(s: &Session, d: &Description, old: Option<&View>, ticket: &str) -> Htm
                     @if c.device_flow{p{"支持设备码登录"}}
                     @for uri in &c.redirect_uris{p{"回调地址 "code{(uri)}}}
                 }
+                @if m.operations.iter().any(|op| op.udp_source) {
+                    p.warning{"此服务申请读取以下操作的 QUIC 来源 IP 和 UDP 端口。"}
+                    @for op in m.operations.iter().filter(|op| op.udp_source) { code{(op.name)} }
+                }
                 details.manifest{
                     summary{"核对摘要和操作（"(m.operations.len())"）"}
                     p{"发布公钥 "code{(d.publisher)}}
@@ -371,7 +375,7 @@ fn dashboard(
                                         }
                                         @if !r.enabled{button.danger name="action" value="uninstall"{"卸载并保留数据"}}
                                         @for c in &r.active.clients{small{"客户端 " code{(c.id)}}}
-                                        @for op in &m.operations{small{code{(op.name)} " · "(op.scope)}}
+                                        @for op in &m.operations{small{code{(op.name)} " · "(op.scope) @if op.udp_source{" · 可读取 QUIC 来源 IP 和 UDP 端口"}}}
                                     }
                                 }
                             }

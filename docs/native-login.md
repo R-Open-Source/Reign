@@ -1,10 +1,10 @@
 # 自有客户端的 Route 原生登录
 
-适用于 Reign 与 reign-client `v0.5.1-pre.1`。Rift、Rime、Remote 可以把登录页直接画在自己的窗口里。登录、刷新、撤销、身份查询和业务调用全程使用 Route。无需浏览器、WebView、Portal、回调端口、HTTPS 地址或公开域名。
+适用于 Reign 与 reign-client `v0.5.1-pre.2`。Rift、Rime、Remote 可以把登录页直接画在自己的窗口里。登录、刷新、撤销、身份查询和业务调用全程使用 Route。无需浏览器、WebView、Portal、回调端口、HTTPS 地址或公开域名。
 
 ## 扫码与粘贴链接
 
-Reign `0.5.1-pre.1` 在「连接客户端」提供两种二维码。管理员先保存至少一项公网或内网 Route 地址，切换网络后确认目标。二维码由 Reign 本机生成，可直接展示、下载 PNG 或复制完整链接。只分享给预期的接收者。旧客户端仍可展开「旧版客户端分开填写」分别复制地址和指纹。
+自 Reign `0.5.1-pre.1` 起，「连接客户端」提供两种二维码。管理员先保存至少一项公网或内网 Route 地址，切换网络后确认目标。二维码由 Reign 本机生成，可直接展示、下载 PNG 或复制完整链接。只分享给预期的接收者。旧客户端仍可展开「旧版客户端分开填写」分别复制地址和指纹。
 
 | 方式 | 手机或桌面端的操作 | 管理员的操作 | 链接中可见的信息 |
 |---|---|---|---|
@@ -171,7 +171,7 @@ scopes = ["profile", "offline_access", "rime:read", "rime:write"]
 ```toml
 [dependencies]
 anyhow = "1"
-reign-client = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.1-pre.1", default-features = false }
+reign-client = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.1-pre.2", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

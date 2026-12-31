@@ -81,6 +81,9 @@ pub struct Operation {
     pub protection: String,
     pub retry: String,
     pub deadline_ms: u32,
+    /// Disclose the gateway-observed UDP socket only for this approved RPC.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub udp_source: bool,
     #[serde(default)]
     pub request_max: u32,
     #[serde(default)]
@@ -223,6 +226,11 @@ impl Manifest {
                     && matches!(op.codec.as_str(), "json" | "cbor" | "bytes")
                     && (1..=60000).contains(&op.deadline_ms),
                 "操作保护级别、编码或时限无效"
+            );
+            ensure!(
+                !op.udp_source
+                    || (op.mode == "unary" && op.protection == "transport" && op.retry == "never"),
+                "UDP 来源仅可用于不重试的传输保护短调用"
             );
             if op.mode == "unary" {
                 ensure!(
@@ -571,6 +579,37 @@ mod tests {
         assert!(d.validate().is_err());
         let mut d = base;
         d.manifest.operations[0].protection = "plaintext".into();
+        assert!(d.validate().is_err());
+    }
+
+    #[test]
+    fn udp_source_is_an_explicit_non_retryable_unary_permission() {
+        let mut d = example();
+        let before = d.manifest.operations.clone();
+        assert!(before.iter().all(|o| !o.udp_source));
+        assert!(
+            !serde_json::to_string(&before)
+                .unwrap()
+                .contains("udp_source")
+        );
+        let index = before.iter().position(|op| op.mode == "unary").unwrap();
+        let op = &mut d.manifest.operations[index];
+        op.udp_source = true;
+        op.retry = "never".into();
+        d.validate().unwrap();
+        assert!(before != d.manifest.operations);
+        d.manifest.operations[index].retry = "safe".into();
+        assert!(d.validate().is_err());
+        d.manifest.operations[index].retry = "never".into();
+        d.manifest.operations[index].protection = "end_to_end".into();
+        assert!(d.validate().is_err());
+        d.manifest.operations = before;
+        d.manifest
+            .operations
+            .iter_mut()
+            .find(|op| op.mode != "unary")
+            .unwrap()
+            .udp_source = true;
         assert!(d.validate().is_err());
     }
 

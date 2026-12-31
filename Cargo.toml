@@ -16,7 +16,7 @@ exclude = ["vendor/route-sdk"]
 resolver = "3"
 
 [workspace.package]
-version = "0.5.1-pre.1"
+version = "0.5.1-pre.2"
 license = "AGPL-3.0-only"
 repository = "https://github.com/R-Open-Source/Reign"
 edition = "2024"
