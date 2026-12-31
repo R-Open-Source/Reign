@@ -169,6 +169,9 @@ pub struct CallContext<'a> {
     pub scope: &'a str,
     pub grant_id: &'a str,
     pub session_id: &'a str,
+    /// Public Route peer at QUIC admission. Absent over TCP or without manifest opt-in.
+    /// Sensitive transport metadata. Never persist it or put it in audit or logs.
+    pub udp_source: Option<SocketAddr>,
     pub request_id: &'a str,
     pub generation: u64,
     pub connection_epoch: u64,
@@ -210,6 +213,22 @@ impl<'a> CallContext<'a> {
             scope,
             grant_id: field("grant_id")?,
             session_id: field("session_id")?,
+            udp_source: ctx
+                .get("udp_source")
+                .map(|v| {
+                    if o.mode != Mode::Unary || o.protection != Protection::Transport {
+                        return Err(Code::Forbidden);
+                    }
+                    let addr = v
+                        .text()?
+                        .parse::<SocketAddr>()
+                        .map_err(|_| Code::Forbidden)?;
+                    if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
+                        return Err(Code::Forbidden);
+                    }
+                    Ok(addr)
+                })
+                .transpose()?,
             request_id: field("request_id")?,
             generation: number("generation")?,
             connection_epoch: number("connection_epoch")?,
@@ -260,5 +279,68 @@ impl Host for Adapter {
     }
     fn close(&self, closed: route::Closed) {
         self.handler.close(closed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use route::{Map, Value};
+
+    #[test]
+    fn udp_source_is_optional_validated_and_only_available_on_unary_transport() {
+        let mut o = Open::new(
+            "demo",
+            1,
+            "check",
+            Mode::Unary,
+            Codec::Json,
+            Protection::Transport,
+            1000,
+        );
+        o.context = Some(Map::from([
+            ("issuer".into(), "test".into()),
+            ("sub".into(), "account".into()),
+            ("client_id".into(), "client".into()),
+            ("app_id".into(), "demo".into()),
+            ("service_id".into(), "demo".into()),
+            ("api_major".into(), 1u64.into()),
+            ("operation".into(), "check".into()),
+            ("space_id".into(), "space".into()),
+            ("grant_id".into(), "grant".into()),
+            ("session_id".into(), "session".into()),
+            ("request_id".into(), "request".into()),
+            ("generation".into(), 1u64.into()),
+            ("connection_epoch".into(), 1u64.into()),
+            ("scopes".into(), Value::Array(vec!["demo:read".into()])),
+        ]));
+        assert_eq!(CallContext::from_open(&o).unwrap().udp_source, None);
+        for invalid in [
+            "example.org:443",
+            "0.0.0.0:1234",
+            "10.0.0.1:0",
+            "[ff02::1]:4567",
+        ] {
+            o.context
+                .as_mut()
+                .unwrap()
+                .insert("udp_source".into(), invalid.into());
+            assert!(CallContext::from_open(&o).is_err());
+        }
+        for addr in ["10.1.2.3:12345", "[fd00::2]:16789"] {
+            o.context
+                .as_mut()
+                .unwrap()
+                .insert("udp_source".into(), addr.into());
+            assert_eq!(
+                CallContext::from_open(&o).unwrap().udp_source,
+                Some(addr.parse().unwrap())
+            );
+        }
+        o.mode = Mode::Bidi;
+        assert!(CallContext::from_open(&o).is_err());
+        o.mode = Mode::Unary;
+        o.protection = Protection::EndToEnd;
+        assert!(CallContext::from_open(&o).is_err());
     }
 }

@@ -1,0 +1,92 @@
+name: Build and exercise Reign preview packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      previous:
+        description: Previous GHCR version to upgrade in the disposable Compose project
+        required: false
+        type: string
+      platform:
+        description: Native Linux target
+        type: choice
+        options: [all, amd64, arm64]
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Reign Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ inputs.platform == 'all' && fromJSON('["amd64","arm64"]') || fromJSON(format('["{0}"]', inputs.platform)) }}
+    runs-on: ${{ matrix.arch == 'amd64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 50
+    env:
+      ARCH: ${{ matrix.arch }}
+      PREVIOUS: ${{ inputs.previous }}
+      TARGET: ${{ matrix.arch == 'amd64' && 'x86_64-unknown-linux-musl' || 'aarch64-unknown-linux-musl' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build static server, tools, service fixture and Wasm module
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-pre\.[0-9]+$ ]]
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          if [[ -n "$PREVIOUS" ]]; then
+            [[ "$PREVIOUS" =~ ^[0-9]+\.[0-9]+\.[0-9]+-pre\.[0-9]+$ && "$PREVIOUS" != "$version" ]]
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+          rustup toolchain install 1.100.1 --profile minimal --target "$TARGET,wasm32-unknown-unknown"
+          rustup override set 1.100.1
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/builder --remap-path-prefix=$PWD=/src --remap-path-scope=all"
+          cargo build --locked --release --target "$TARGET" -p reign -p reign-package -p reign-portal -p reign-client -p relay-lab --bins
+          cargo build --locked --release --target "$TARGET" -p reign-client --example route-check
+          cargo build --locked --release --target wasm32-unknown-unknown -p preferences
+          bin="$PWD/target/$TARGET/release"
+          echo "BIN=$bin" >> "$GITHUB_ENV"
+          for file in reign reign-client reign-pack reign-portal relay-lab; do
+            if readelf -l "$bin/$file" | grep INTERP; then exit 1; fi
+            sha256sum "$bin/$file"
+          done
+          mkdir -p "dist/linux-$ARCH"
+          cp "$bin/reign" "dist/linux-$ARCH/reign"
+          cp target/wasm32-unknown-unknown/release/preferences.wasm dist/
+      - name: Verify image contents and package the exact tested binary
+        run: |
+          set -euo pipefail
+          image="dist/reign-$VERSION-linux-$ARCH.tar"
+          docker buildx build --platform "linux/$ARCH" --build-arg SOURCE=prebuilt \
+            --tag "reign:$VERSION" --provenance=false --output "type=docker,dest=$image" .
+          python3 -B scripts/verify-image.py "$image" "$ARCH" "$VERSION" --binary "$BIN/reign"
+          docker load -i "$image"
+          python3 -B scripts/bundle.py "linux-$ARCH" --tools "$BIN"
+          sha256sum "dist/reign-$VERSION-linux-$ARCH.tar.gz"
+      - name: Exercise Route, service installation and recovery on disposable volumes
+        run: |
+          set -euo pipefail
+          docker pull postgres:17
+          docker pull rustfs/rustfs:latest
+          if [[ -n "$PREVIOUS" ]]; then
+            export REIGN_UPGRADE_FROM="ghcr.io/r-open-source/reign:$PREVIOUS"
+            docker pull "$REIGN_UPGRADE_FROM"
+          fi
+          export REIGN_PACK="$BIN/reign-pack" REIGN_CLIENT="$BIN/reign-client"
+          export REIGN_PORTAL="$BIN/reign-portal" REIGN_ROUTE_CHECK="$BIN/examples/route-check"
+          export REIGN_TEST_PACKAGES="$RUNNER_TEMP/service-fixture" REIGN_TEST_DIRECTORY=1
+          python3 -B tests/services.py --build-for "linux-$ARCH" --program "$BIN/relay-lab" --releases "$REIGN_TEST_PACKAGES"
+          ./scripts/test-image.sh "reign:$VERSION"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: reign-linux-${{ matrix.arch }}
+          path: dist/reign-*-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3

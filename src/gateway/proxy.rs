@@ -100,6 +100,11 @@ pub async fn admit(
     ctx.insert("connection_epoch".into(), running.live.epoch.into());
     ctx.insert("generation".into(), running.record.generation.into());
     ctx.insert("scopes".into(), Value::Array(vec![op.scope.clone().into()]));
+    // SessionInfo is supplied by Route on the authenticated public connection.
+    // A caller cannot set context, and the internal service socket is unrelated.
+    if op.udp_source && session.peer.transport == route::Transport::Quic {
+        ctx.insert("udp_source".into(), session.peer.address.to_string().into());
+    }
     let mut outbound = o.clone();
     outbound.context = Some(ctx);
     outbound.space_hint = None;

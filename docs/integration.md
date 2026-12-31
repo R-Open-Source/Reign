@@ -1,6 +1,6 @@
 # R Open Source 统一接入规范 v3
 
-适用 **Reign v0.5.1-pre.1** 和同标签的 `reign-service`、`reign-package`、`reign-client`。受管服务只加载 v3 签名包。Route 线协议与 C ABI 仍为 v1。旧版 SQLite 实例先[离线迁移](recovery.md#从-sqlite-离线迁移)，旧服务必须改造后重新签名。Wasm 模块保留[原有接口](modules.md)，数据由宿主写入 PostgreSQL。
+适用 **Reign v0.5.1-pre.2** 和同标签的 `reign-service`、`reign-package`、`reign-client`。受管服务只加载 v3 签名包。Route 线协议与 C ABI 仍为 v1。旧版 SQLite 实例先[离线迁移](recovery.md#从-sqlite-离线迁移)，旧服务必须改造后重新签名。Wasm 模块保留[原有接口](modules.md)，数据由宿主写入 PostgreSQL。
 
 ## 三个产品先改哪些地方
 
@@ -18,6 +18,10 @@
 1. 客户端采用[内置 Route 登录](native-login.md)。扫码和粘贴共用 [ConnectionLink 接入规范](native-login.md#扫码与粘贴链接)。通用码核对根指纹，设备专属码使用本机公钥申请、由本机私钥解封。在每个受信任的自有客户端清单增加 `native_login = true`，支持直连或通过[在线可信目录](deployment.md#在线可信目录)使用永久 ID，首次核验指纹。使用在线目录时实现 `DirectoryCheckpoint` 保存版本。使用 `NativeClient` 的 `begin`、`approve`、`connect` 和 `refresh`。不再依赖本机 Portal。业务开关和设备配对均由产品决定。
 2. 服务端使用 `manifest_version = 3`。数据库声明为 `postgresql`，以 SQLx 异步参数化查询重写旧 SQL。PostgreSQL 的 `schema_version` 重新从 1 建立。使用旧行迁移接口处理已有数据。
 3. Rime 将原书和附件改用异步 `FileStore`。Rift、Remote 当前没有持久文件需求，保留 `files = false` 即可。不要将 S3 密钥或数据库地址引入产品配置。
+
+## 可选的 UDP 来源
+
+从本版起，服务可按操作申请 [UDP 来源](services.md#按操作申请-udp-来源)。仅当管理员批准了声明该权限的操作，且调用方通过 QUIC 连接网关时，服务 SDK 的 `CallContext::udp_source` 才有值。网络探测、会话归属和数据发送由产品实现。Reign 不开放公共 STUN 服务。
 
 ## 最小交付物
 
@@ -41,7 +45,7 @@
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
-reign-service = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.1-pre.1" }
+reign-service = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.1-pre.2" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

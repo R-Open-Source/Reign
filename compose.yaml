@@ -1,6 +1,6 @@
 services:
   reign:
-    image: ${REIGN_IMAGE:-ghcr.io/r-open-source/reign:0.5.1-pre.1}
+    image: ${REIGN_IMAGE:-ghcr.io/r-open-source/reign:0.5.1-pre.2}
     init: true
     restart: unless-stopped
     stop_grace_period: 60s
