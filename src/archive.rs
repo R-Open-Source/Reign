@@ -162,7 +162,7 @@ pub async fn backup(cfg: &Config, db: &Db, storage: &str, output: &Path) -> Resu
     store::prepare(&managed)?;
     let root = cfg.data_dir();
     let items = records(db).await?;
-    let objects = Objects::load(db, storage, &root)?;
+    let objects = Objects::load(db, storage, &root).await?;
     let databases = payload.join("databases");
     let blobs = payload.join("objects");
     directory(&databases)?;
@@ -375,7 +375,7 @@ impl Stage {
                     eprintln!("无法清理临时业务库 {name}，请核对实例归属");
                 }
             }
-            if let Ok(storage) = Objects::load(&self.db, &self.storage, &self.root) {
+            if let Ok(storage) = Objects::load(&self.db, &self.storage, &self.root).await {
                 let _ = sqlx::query("DELETE FROM service_files")
                     .execute(&self.db.pool)
                     .await;
@@ -431,7 +431,7 @@ pub async fn restore(cfg: &Config, db: &Db, input: &Path) -> Result<()> {
             .execute(pool)
             .await?;
         store::snapshot(&payload.join("managed"), &stage.root)?;
-        let objects = Objects::load(&stage.db, &stage.storage, &stage.root)?;
+        let objects = Objects::load(&stage.db, &stage.storage, &stage.root).await?;
         objects
             .archive_files(&payload.join("objects"), true)
             .await?;

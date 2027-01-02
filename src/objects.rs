@@ -4,19 +4,16 @@
 //! The host owns S3 credentials. Product code sees only a capability tied to
 //! its authenticated process and generation. A new immutable blob is uploaded
 //! before switching the logical mapping in a PostgreSQL transaction.
+pub(crate) mod storage;
+
 use crate::{
     auth::secret,
-    config::{optional_secret, required_secret},
     db::Db,
     manager::{Record, store},
 };
 use anyhow::{Context, Result, ensure};
 use futures_util::TryStreamExt;
-use object_store::{
-    Certificate, ClientOptions, ObjectStoreExt, WriteMultipart,
-    aws::{AmazonS3, AmazonS3Builder},
-    path::Path as Key,
-};
+use object_store::{ObjectStoreExt, WriteMultipart, aws::AmazonS3, path::Path as Key};
 use reign_service::{FILE_CHUNK, ObjectInfo, ObjectRequest, Page, Usage};
 use route::{Code, Stream};
 use sha2::{Digest, Sha256};
@@ -30,7 +27,6 @@ use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     sync::{RwLock, Semaphore},
 };
-use zeroize::Zeroizing;
 
 #[derive(Clone)]
 pub struct Binding {
@@ -56,7 +52,8 @@ impl Binding {
 #[derive(Clone)]
 pub struct Objects {
     db: Db,
-    client: Option<Arc<AmazonS3>>,
+    active: Arc<std::sync::OnceLock<storage::Active>>,
+    setup: Arc<tokio::sync::Mutex<()>>,
     prefix: String,
     work: PathBuf,
     io: Arc<Semaphore>,
@@ -111,89 +108,18 @@ impl Blob {
 const MAX_OBJECT: u64 = 5 * 1024 * 1024 * 1024 * 1024;
 
 impl Objects {
-    pub fn load(db: &Db, volume: &str, root: &Path) -> Result<Self> {
-        ensure!(store::safe_data_id(volume), "无效的存储命名空间");
-        let mut value = Self {
-            db: db.clone(),
-            client: None,
-            prefix: format!("reign/{volume}"),
-            work: root.join("work"),
-            io: Arc::new(Semaphore::new(8)),
-        };
-        let Some(bucket) = optional_secret("REIGN_S3_BUCKET")? else {
-            return Ok(value);
-        };
-        let endpoint = required_secret("REIGN_S3_ENDPOINT")?;
-        let url = url::Url::parse(&endpoint).context("无效 S3 地址")?;
-        let http = std::env::var("REIGN_S3_ALLOW_HTTP").as_deref() == Ok("1");
-        ensure!(
-            (url.scheme() == "https" || http && url.scheme() == "http")
-                && url.host_str().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-                && url.path() == "/",
-            "S3 需要 HTTPS 地址，隔离网络可显式设置 REIGN_S3_ALLOW_HTTP=1"
-        );
-        let secret = Zeroizing::new(required_secret("REIGN_S3_SECRET_KEY")?);
-        let mut options = ClientOptions::new().with_allow_http(url.scheme() == "http" && http);
-        if let Some(path) = std::env::var_os("REIGN_S3_CA_FILE").filter(|p| !p.is_empty()) {
-            ensure!(url.scheme() == "https", "S3 自定义 CA 必须配合 HTTPS 端点");
-            let certs =
-                Certificate::from_pem_bundle(&fs::read(path).context("无法读取 S3 CA 证书")?)
-                    .context("无效的 S3 CA 证书")?;
-            ensure!(!certs.is_empty(), "S3 CA 文件没有证书");
-            for cert in certs {
-                options = options.with_root_certificate(cert);
-            }
-        }
-        let mut builder = AmazonS3Builder::new()
-            .with_bucket_name(bucket)
-            .with_endpoint(endpoint.trim_end_matches('/'))
-            .with_region(optional_secret("REIGN_S3_REGION")?.unwrap_or_else(|| "us-east-1".into()))
-            .with_client_options(options)
-            .with_virtual_hosted_style_request(false)
-            .with_access_key_id(required_secret("REIGN_S3_ACCESS_KEY")?)
-            .with_secret_access_key(secret.as_str());
-        if let Some(token) = optional_secret("REIGN_S3_SESSION_TOKEN")? {
-            builder = builder.with_token(token);
-        }
-        value.client = Some(Arc::new(
-            builder
-                .build()
-                .map_err(|_| anyhow::anyhow!("无效的 S3 配置"))?,
-        ));
-        Ok(value)
-    }
     pub fn require_bucket(&self) -> Result<()> {
         self.client().map(|_| ())
     }
     fn client(&self) -> Result<&AmazonS3> {
-        self.client
-            .as_deref()
+        self.active
+            .get()
+            .map(|active| &active.client)
             .context("请在 Reign 配置私有的 S3 存储桶")
     }
     fn key(&self, b: &Blob) -> Result<Key> {
         b.validate()?;
         Ok(Key::from(format!("{}/{}", self.prefix, b.path)))
-    }
-    pub async fn check(&self) -> Result<()> {
-        let bucket = self.client()?;
-        let key = Key::from(format!("{}/probes/{}", self.prefix, secret()));
-        bucket
-            .put(&key, bytes::Bytes::from_static(b"reign").into())
-            .await
-            .context("无法写入 S3")?;
-        let read = bucket.get(&key).await;
-        let success = if let Ok(get) = read {
-            get.bytes().await.is_ok_and(|v| v.as_ref() == b"reign")
-        } else {
-            false
-        };
-        bucket.delete(&key).await.context("无法清理 S3 测试对象")?;
-        ensure!(success, "S3 回读失败");
-        Ok(())
     }
     pub async fn check_quota(&self, r: &Record) -> Result<()> {
         let Some(binding) = Binding::new(r) else {
@@ -232,7 +158,7 @@ impl Objects {
     /// Only delete immutable objects explicitly recorded by this installation.
     /// Unmapped pending transfers can only be reaped after a supervisor restart.
     pub async fn gc(&self, startup: bool) -> Result<()> {
-        let Some(client) = self.client.as_deref() else {
+        let Some(client) = self.active.get().map(|active| &active.client) else {
             return Ok(());
         };
         let mut cursor = String::new();

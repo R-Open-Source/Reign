@@ -201,7 +201,7 @@ pub async fn import(cfg: &Config, db: &Db, input: &Path) -> Result<()> {
             store::write_file(&stage.root.join("settings.key"), &regular(&key, 32)?, 0o600)?;
         }
         resources::Key::load(&stage.root)?;
-        let objects = Objects::load(&stage.db, &stage.storage, &stage.root)?;
+        let objects = Objects::load(&stage.db, &stage.storage, &stage.root).await?;
         for item in lines(&folder.join("installed.ndjson"))? {
             product(&stage, &objects, &folder, serde_json::from_str(&item?)?).await?;
         }

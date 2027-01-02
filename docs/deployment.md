@@ -18,7 +18,58 @@
 
 已有离线包的目录中含 `deploy/compose.yaml`、`deploy/reign.toml` 和 `deploy/plugins/`。源码用户在仓库根目录执行部署命令。空的 `plugins/` 目录需要保留。
 
-### 一次性准备 PostgreSQL 和 S3
+### 配套部署
+
+**新建实例**可使用 Docker Compose 插件和随包提供的 `reign-setup`。在仓库根目录或 Linux 发行包的 `deploy/` 执行。以下命令选一条，地址换成部署主机的可达 IP。
+
+```sh
+# 在网页初始化时选择内置 RustFS 或外部 S3
+./reign-setup --data-dir /srv/reign-data --route-host 192.168.1.50
+
+# 直接启用内置存储并检查读写
+./reign-setup --storage builtin --data-dir /srv/reign-data --route-host 192.168.1.50
+
+# 只配套数据库，使用已有的 S3、MinIO 或 RustFS
+./reign-setup --storage external --route-host 192.168.1.50
+```
+
+默认仅绑定 `127.0.0.1:8788` 的 TCP 和 UDP。使用 `--route-port` 和 `--portal-port` 可分别选择 Route 端口和管理设备的本机端口。脚本写入 `.env` 并启动服务。已有 `.env` 时会直接退出。要先检查配置，追加 `--prepare-only`，确认后执行 `docker compose up -d --wait reign`。此后在原目录直接使用 `docker compose` 即可。
+
+| 模式 | 随项目启动的服务 | 管理员首次登录 |
+| --- | --- | --- |
+| `choose`，默认 | Reign、PostgreSQL 17、RustFS | 可选择内置或外部存储，也可跳过。选择外部时已部署的 RustFS 保持空闲 |
+| `builtin` | Reign、PostgreSQL 17、RustFS | 直接使用配好的内置桶，支持再次检测读写 |
+| `external` | Reign、PostgreSQL 17 | 输入已有私有桶的端点、桶名、区域和访问密钥。也可以在部署时设置 `REIGN_S3_*` |
+
+配套服务使用固定摘要的多架构镜像。准备离线环境时，除了 Reign 镜像，还需要预先拉取或导入 `compose.postgres.yaml` 和 `compose.rustfs.yaml` 指定的镜像。保留 `docker/bootstrap/`。部署文件需要能被各容器的运行用户读取。运行完成后，`storage-keys` 和 `storage-init` 显示 `Exited (0)` 属于正常状态。
+
+- PostgreSQL 17 位于独立网络 `pg_private`，首次启动时生成专用非超级用户、数据库和 TLS 证书。服务端只挂载连接 URL 和证书，使用 `verify-full`。数据库管理可执行 `docker compose exec -u postgres database psql -d reign`。自动生成的服务器证书有效期为 5 年，可运行 `docker compose exec -T -u postgres database openssl x509 -in /run/pg-owner/server.crt -noout -dates` 检查日期，须提前续签并更新客户端信任证书。
+- RustFS 位于独立网络 `s3_private`。部署脚本选择宿主机数据父目录，默认 `./reign-data`。在其中的 `rustfs/objects` 持久保存对象。仅使用独立且空的 `rustfs/` 子目录，保留 `.reign-instance` 标记。目录与凭据不匹配时初始化任务会中止。管理页无法更改宿主机挂载路径。
+- 内置桶名为 `reign-private`，阻止公开访问。初始化任务为 Reign 准备独立的应用账号，仅允许访问指定桶和 `reign/` 下的对象。容器内使用私有网络的 HTTP 连接，关闭 RustFS 控制台。无需公开 5432、9000 或 9001，也无需挂载 Docker socket。客户端仍走 Route。
+- 内置 RustFS 是[单机单目录部署](https://docs.rustfs.com/en/installation/container/docker)，请在其他磁盘或设备保留[可恢复的备份](recovery.md#配套存储的备份与恢复)。多个产品共用一个桶，Reign 在账号、服务、数据版本及个人空间之间隔离文件。产品通过 SDK 访问，不需要分别配置 S3。
+
+### 已有实例接入文件存储
+
+保留原数据库、项目名、账号卷、`issuer`、管理入口文件和现有 Compose 覆盖文件。升级 Reign 和 Portal 后，已有管理员可直接从「服务中心 → 公共存储」或「数据与配置 → 公共存储」进入。状态正常的现有 S3 部署可继续使用原配置，无需重新初始化。
+
+1. **使用外部桶**时，在管理页填写已有私有桶和专用凭据。默认要求 HTTPS。如需私有 CA，在部署端挂载证书并设置 `REIGN_S3_CA_FILE`。验证通过后，凭据使用该实例的配置密钥加密保存在 PostgreSQL 中。启用后立即生效。部署端已经指定存储时，管理页显示配置来源并允许检测，不会覆盖部署端凭据。
+2. **原实例尚未使用 S3，准备接入内置桶**时，先备份。在原目录补齐 `compose.rustfs.yaml`、`docker/bootstrap/storage-keys.sh` 和 `docker/bootstrap/storage-init.sh`。把 `compose.rustfs.yaml` 追加到原 `COMPOSE_FILE` 列表，设置 `REIGN_DATA_DIR` 为数据父目录。Linux 只使用基础 Compose 时可参考下方示例。已有自定义文件时请保留原来的完整列表。不要再添加一个 PostgreSQL 实例。
+
+```dotenv
+COMPOSE_FILE=compose.yaml:compose.rustfs.yaml
+REIGN_DATA_DIR=/srv/reign-data
+REIGN_STORAGE_MODE=builtin
+```
+
+```sh
+docker compose config --quiet
+docker compose up -d --wait reign
+docker compose exec -T reign /reign storage-check
+```
+
+3. 进入「服务中心」安装 Rime 等需要文件存储的组件。验证会写入随机测试对象、核对内容并删除。检查失败时请核对地址、区域、凭据、证书和对象读写删除权限。Web 配置首次验证失败不会保存。启用后不可在页面上直接换桶，切换存储需要先迁移已有文件。
+
+### 使用已有 PostgreSQL 和 S3
 
 默认 Compose 仅启动 Reign。PostgreSQL 和 S3 可使用已有基础设施。应用无需分别填写数据库或对象存储凭据。本版支持 PostgreSQL 17 和 18。启动时先检查主版本，其他版本会在数据库写入前被拒绝。下例使用 PostgreSQL 17，Docker 运行镜像包含 PostgreSQL 18 的 `pg_dump`、`pg_restore` 和依赖，不带数据库服务器。原生运行需将支持 Zstandard 的匹配版客户端加入 PATH，建议客户端与服务器使用同一主版本。自备客户端需预先验证备份和恢复。跨版本导入受 PostgreSQL 工具的兼容性限制。[pg_dump 官方说明](https://www.postgresql.org/docs/18/app-pgdump.html)
 
@@ -66,9 +117,11 @@ REIGN_S3_SECRET_KEY='替换为秘密访问密钥'
 
 | 配置 | 默认值及说明 |
 | --- | --- |
-| `REIGN_IMAGE` | 仓库 Compose 默认 `ghcr.io/r-open-source/reign:0.5.2-pre.1`，离线包默认 `reign:0.5.2-pre.1` |
+| `REIGN_IMAGE` | 仓库 Compose 默认 `ghcr.io/r-open-source/reign:0.5.3-pre.1`，离线包默认 `reign:0.5.3-pre.1` |
 | `REIGN_DATABASE_URL` | 必填，或用 `REIGN_DATABASE_URL_FILE`。旧的 `REIGN_DATABASE` 已禁用 |
 | `REIGN_STATE_DIR` | 镜像内为 `/data`，持久保存卷标识、配置密钥、签名包、恢复点与工作区。原生运行也可在 `reign.toml` 配置 `state_dir` |
+| `REIGN_DATA_DIR` | 宿主机上配套 RustFS 的数据父目录。默认 `./reign-data`。数据库和账号仍使用各自持久卷 |
+| `REIGN_STORAGE_MODE` | 配套存储可使用 `choose` 或 `builtin`。运行 `reign-setup --storage external` 会省略 RustFS 覆盖文件 |
 | `REIGN_S3_ENDPOINT`、`REIGN_S3_BUCKET` | S3 根地址和预建桶名 |
 | `REIGN_S3_CA_FILE` | 可选，挂载到容器的私有 CA PEM 证书文件。仍执行证书链和主机名验证 |
 | `REIGN_S3_REGION` | 默认 `us-east-1`，与存储端签名区域保持一致 |
@@ -90,22 +143,22 @@ REIGN_S3_SECRET_KEY='替换为秘密访问密钥'
 
 ### 获取镜像
 
-**在线拉取**时在包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录中执行。仓库的 Compose 已固定 GHCR 版本。使用离线包内的部署文件时，先在 `.env` 写入 `REIGN_IMAGE=ghcr.io/r-open-source/reign:0.5.2-pre.1`。
+**在线拉取**时在包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录中执行。仓库的 Compose 已固定 GHCR 版本。使用离线包内的部署文件时，先在 `.env` 写入 `REIGN_IMAGE=ghcr.io/r-open-source/reign:0.5.3-pre.1`。
 
 ```sh
 docker compose pull reign
 docker compose config --images
 ```
 
-[GHCR 镜像](https://github.com/R-Open-Source/Reign/pkgs/container/reign) 同时支持 `linux/amd64` 和 `linux/arm64`。`0.5.2-pre.1` 与 `v0.5.2-pre.1` 指向同一个多架构索引。只有显式指定 `REIGN_IMAGE=ghcr.io/r-open-source/reign:preview` 才会在拉取时跟随预览版本。需要锁定镜像内容时使用 `ghcr.io/r-open-source/reign@sha256:<多架构索引摘要>`。预发布不更新 `latest`。
+[GHCR 镜像](https://github.com/R-Open-Source/Reign/pkgs/container/reign) 同时支持 `linux/amd64` 和 `linux/arm64`。`0.5.3-pre.1` 与 `v0.5.3-pre.1` 指向同一个多架构索引。只有显式指定 `REIGN_IMAGE=ghcr.io/r-open-source/reign:preview` 才会在拉取时跟随预览版本。需要锁定镜像内容时使用 `ghcr.io/r-open-source/reign@sha256:<多架构索引摘要>`。预发布不更新 `latest`。
 
 **离线导入**。解压对应架构的发行包后，使用包内的 `deploy/compose.yaml`。清除环境中指向其他镜像的 `REIGN_IMAGE` 覆盖项。
 
 ```sh
 sha256sum -c SHA256SUMS
 cd deploy
-docker load -i ../reign-0.5.2-pre.1-linux-amd64.tar
-# ARM64 主机使用 ../reign-0.5.2-pre.1-linux-arm64.tar
+docker load -i ../reign-0.5.3-pre.1-linux-amd64.tar
+# ARM64 主机使用 ../reign-0.5.3-pre.1-linux-arm64.tar
 ```
 
 ### 首次启动
@@ -126,13 +179,13 @@ docker compose ps
 docker compose exec -T reign /reign setup-code
 ```
 
-1. 设置码有效期为 15 分钟，仅能成功提交一次。再次领取会立即替换旧码。输入管理员账号及两次密码。密码至少 12 个字符，不超过 256 字节。创建成功后直接进入「连接客户端」。
+1. 设置码有效期为 15 分钟，仅能成功提交一次。再次领取会立即替换旧码。输入管理员账号及两次密码。密码至少 12 个字符，不超过 256 字节。创建成功后进入「设置公共存储」，选择存储并验证，或稍后再配置。
 2. 填写客户端实际可达的公网或内网 Route 地址，至少一项。使用端口转发时公网地址要写中转入口。此配置只用于分发链接，不改动监听、目录发布或网络转发。保存后核实地址，再分发[通用码或设备专属码](native-login.md#扫码与粘贴链接)。
 3. 配置过 S3 时可运行 `docker compose exec -T reign /reign storage-check` 做独立的写入、回读和删除。在「服务中心」安装所需的签名服务包。
 
 无浏览器部署可在**首次启动之前**使用 `docker compose run --rm --no-deps --pull never reign init admin` 并交互输入密码。已通过网页、命令行或恢复流程初始化的数据库不会重新开放设置页。忘记密码时使用 `docker compose exec reign /reign reset-password 管理员账号`，该账号的已有登录会被注销。更新旧实例时保留账号库、状态卷和管理设备的入口文件，替换服务端与 `reign-portal` 程序后直接登录。请勿删除数据卷以重新初始化。
 
-两种架构的离线镜像均标记为 `reign:0.5.2-pre.1`，同一台主机只导入所需架构。
+两种架构的离线镜像均标记为 `reign:0.5.3-pre.1`，同一台主机只导入所需架构。
 
 ### 在线可信目录
 
@@ -216,7 +269,7 @@ rustup target add wasm32-unknown-unknown
 REIGN_PACK="$PWD/target/release/reign-pack" python3 -B tests/services.py --browser
 
 docker compose -f compose.yaml -f compose.build.yaml build
-./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.2-pre.1
+./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.3-pre.1
 ./scripts/package.sh
 ```
 
@@ -227,7 +280,7 @@ work=$(mktemp -d)
 REIGN_PACK="$PWD/target/release/reign-pack" python3 -B tests/services.py \
   --build-for linux-amd64 --program target/x86_64-unknown-linux-musl/release/relay-lab \
   --releases "$work"
-REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.2-pre.1
+REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.3-pre.1
 ```
 
 可单独执行 `python3 -B tests/onboarding.py` 检查首次设置、重复提交、普通和设备专属链接、错误密钥及持久化。设置 `REIGN_BROWSER=1` 会额外运行 Playwright 浏览器检查。已安装 Pillow 和 zxing-cpp 时设置 `REIGN_DECODE_QR=1` 可独立解码两类 PNG，校验与复制链接一致。

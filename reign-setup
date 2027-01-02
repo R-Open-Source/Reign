@@ -1,0 +1,102 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Fresh deployments only. Existing directories and credentials stay with their instance.
+set -eu
+usage() {
+    cat <<'HELP'
+用法
+  ./reign-setup [--data-dir 目录] [--storage choose|builtin|external]
+                [--route-host IP] [--route-port 端口] [--portal-port 端口]
+                [--prepare-only]
+
+配套 PostgreSQL 17。默认同时部署私有 RustFS，管理员首次登录时选择内置或外部 S3。
+  --data-dir      RustFS 数据父目录，默认是部署目录下的 reign-data
+  --storage       choose 在管理页选择，builtin 直接使用内置桶，external 仅部署数据库
+  --route-host    Route 绑定地址，默认 127.0.0.1。局域网部署请指定服务器内网 IP
+  --route-port    Route TCP 和 UDP 端口，默认 8788
+  --portal-port   管理设备上的回环端口，默认 8780
+  --prepare-only  仅生成并校验 .env，稍后运行 docker compose up -d
+HELP
+}
+die() { printf '%s\n' "$1" >&2; exit 1; }
+port() {
+    case $1 in ''|*[!0-9]*|0*) die '请指定 1 到 65535 之间的端口。';; esac
+    [ "$1" -le 65535 ] || die '端口超出范围。'
+}
+
+cd "$(dirname "$0")"
+storage=choose
+directory=./reign-data
+host=127.0.0.1
+route=8788
+portal=8780
+start=yes
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0;;
+        --prepare-only) start=no; shift; continue;;
+    esac
+    [ "$#" -ge 2 ] && [ -n "$2" ] || die '缺少参数，请运行 ./reign-setup --help。'
+    case "$1" in
+        --storage) storage=$2;;
+        --data-dir) directory=$2;;
+        --route-host) host=$2;;
+        --route-port) route=$2;;
+        --portal-port) portal=$2;;
+        *) die '无法识别参数，请运行 ./reign-setup --help。';;
+    esac
+    shift 2
+done
+
+[ ! -e .env ] && [ ! -L .env ] || die '现有 .env 已保留。请在原部署目录用 docker compose 管理已有实例。'
+[ -z "${COMPOSE_FILE:-}" ] && [ -z "${REIGN_DATABASE_URL:-}" ] && [ -z "${REIGN_DATABASE_URL_FILE:-}" ] ||
+    die '检测到已有 Compose 或数据库配置。请保留原部署，按部署文档使用独立的配套服务。'
+case "$directory" in *"'"*|*'\'*|*'
+'*|*'..'*) die '请使用不含单引号、反斜杠、换行或 .. 的存储目录。';; esac
+case "$host" in ''|*[!0-9.]*) die '请填写 Route 绑定的 IPv4 地址。';; esac
+port "$route"
+port "$portal"
+[ "$route" != "$portal" ] || die 'Route 和本机 Portal 应选择不同端口。'
+files=compose.yaml:compose.postgres.yaml
+case "$storage" in
+    choose|builtin) files="$files:compose.rustfs.yaml";;
+    external) ;;
+    *) die '--storage 仅支持 choose、builtin 或 external。';;
+esac
+docker compose version >/dev/null
+# Some extractors apply the operator's umask to new directories. Only fix
+# the empty placeholder shipped here, never a populated or symlinked tree.
+if [ -d plugins ] && [ ! -L plugins ] && [ -f plugins/.gitkeep ] &&
+    [ ! -L plugins/.gitkeep ] && [ ! -s plugins/.gitkeep ] &&
+    [ "$(ls -A plugins)" = .gitkeep ]; then
+    chmod 0755 plugins
+fi
+umask 077
+tmp=$(mktemp .reign-setup.XXXXXXXX)
+trap 'rm -f "$tmp"' EXIT
+cat >"$tmp" <<EOF
+# Reign companion services. Retain this file and the original project name.
+COMPOSE_FILE=$files
+REIGN_DATA_DIR='$directory'
+REIGN_STORAGE_MODE=$storage
+REIGN_ROUTE_HOST=$host
+REIGN_ROUTE_PORT=$route
+REIGN_PORT=$portal
+EOF
+docker compose --env-file "$tmp" config --quiet
+# Use an atomic link, so a concurrent bootstrap cannot replace a saved configuration.
+ln "$tmp" .env || die '无法创建 .env，原配置已保留。'
+if [ "$start" = no ]; then
+    echo '配置已写入 .env。运行 docker compose up -d 启动。'
+    exit 0
+fi
+docker compose up -d --wait --wait-timeout 180 reign
+if [ "$storage" = builtin ]; then
+    docker compose exec -T reign /reign storage-check
+fi
+cat <<'HELP'
+Reign 与 PostgreSQL 已就绪。在部署目录核对 Route 指纹并领取首次设置码。
+  docker compose exec -T reign /reign route-info
+  docker compose exec -T reign /reign setup-code
+请按部署说明为管理设备签发 Portal，使用该设备的本地入口完成设置。
+HELP

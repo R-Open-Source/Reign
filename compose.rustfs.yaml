@@ -1,0 +1,91 @@
+# Optional single-node object store. Only Reign and the bootstrap job use this network.
+x-rustfs: &rustfs
+  image: rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,noexec,size=64m,uid=10001,gid=10001,mode=0700
+  logging:
+    driver: local
+
+services:
+  storage-keys:
+    <<: *rustfs
+    user: "0:0"
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    network_mode: none
+    entrypoint: ["/bin/sh", "/etc/reign/storage-keys.sh"]
+    volumes:
+      - type: bind
+        source: ${REIGN_DATA_DIR:-./reign-data}/rustfs
+        target: /data
+      - rustfs_owner:/run/owner
+      - rustfs_client:/run/client
+      - ./docker/bootstrap/storage-keys.sh:/etc/reign/storage-keys.sh:ro
+
+  rustfs:
+    <<: *rustfs
+    user: "10001:10001"
+    restart: unless-stopped
+    stop_grace_period: 60s
+    networks: [s3_private]
+    depends_on:
+      storage-keys:
+        condition: service_completed_successfully
+    environment:
+      RUSTFS_ACCESS_KEY_FILE: /run/owner/access
+      RUSTFS_SECRET_KEY_FILE: /run/owner/secret
+      RUSTFS_VOLUMES: /data/objects
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "false"
+      RUSTFS_OBS_LOG_DIRECTORY: /tmp/logs
+      RUSTFS_OBS_LOGGER_LEVEL: warn
+    volumes:
+      - type: bind
+        source: ${REIGN_DATA_DIR:-./reign-data}/rustfs
+        target: /data
+      - rustfs_owner:/run/owner:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "3", "http://127.0.0.1:9000/health/ready"]
+      start_period: 30s
+      start_interval: 2s
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  storage-init:
+    <<: *rustfs
+    user: "10001:10001"
+    networks: [s3_private]
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    environment:
+      HOME: /tmp
+    entrypoint: ["/bin/sh", "/etc/reign/storage-init.sh"]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m,uid=10001,gid=10001,mode=0700
+      - /data:rw,nosuid,nodev,noexec,size=1m,uid=10001,gid=10001,mode=0700
+    volumes:
+      - rustfs_owner:/run/owner:ro
+      - rustfs_client:/run/client:ro
+      - ./docker/bootstrap/storage-init.sh:/etc/reign/storage-init.sh:ro
+
+  reign:
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+    networks: [default, s3_private]
+    environment:
+      REIGN_BUNDLED_S3: /run/reign-s3
+      REIGN_STORAGE_MODE: ${REIGN_STORAGE_MODE:-choose}
+    volumes:
+      - rustfs_client:/run/reign-s3:ro
+
+networks:
+  s3_private:
+    internal: true
+volumes:
+  rustfs_owner:
+  rustfs_client:

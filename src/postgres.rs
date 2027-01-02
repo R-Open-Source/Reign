@@ -263,6 +263,7 @@ pub async fn dump(addr: &str, path: &Path, core: bool) -> Result<()> {
             "grants",
             "refresh_tokens",
             "portals",
+            "reign_storage",
             "inactive_data",
             "retired_backups",
         ] {

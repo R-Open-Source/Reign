@@ -50,6 +50,10 @@ const opts = process.env.CHROMIUM_PATH ? {executablePath:process.env.CHROMIUM_PA
     await page.fill("input[name=password]", password);
     await page.fill("input[name=confirm]", password);
     await page.locator("form[action='/admin/setup'] button").click();
+    await page.getByRole("heading",{name:"设置公共存储"}).waitFor();
+    assert.ok((await page.innerText('main')).includes('PostgreSQL'));
+    await layout("storage");
+    await page.getByRole("link",{name:"稍后配置"}).click();
     await page.locator("input[name=public]").waitFor();
     await layout("addresses");
     await page.fill("input[name=public]", endpoint);

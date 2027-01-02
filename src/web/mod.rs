@@ -3,6 +3,7 @@ mod data;
 mod history;
 mod services;
 mod setup;
+mod storage;
 mod views;
 pub use views::{consent, device_input, login_form, message};
 
@@ -28,6 +29,10 @@ pub fn router() -> Router<Shared> {
     Router::new()
         .merge(connect::router())
         .route("/admin/setup", get(setup::form).post(setup::create))
+        .route(
+            "/admin/storage",
+            get(storage::home).post(storage::configure),
+        )
         .merge(services::router())
         .merge(data::router())
         .merge(history::router())
@@ -92,6 +97,7 @@ fn safe_next(next: &str) -> &str {
                 | "/device"
                 | "/admin/users"
                 | "/admin/connect"
+                | "/admin/storage"
                 | "/admin/modules"
                 | "/admin/services"
                 | "/admin/data"

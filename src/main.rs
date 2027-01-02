@@ -284,7 +284,8 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Action::StorageCheck => {
-            objects::Objects::load(&db, &storage, &cfg.data_dir())?
+            objects::Objects::load(&db, &storage, &cfg.data_dir())
+                .await?
                 .check()
                 .await?;
             println!("S3 写入、读取和删除均正常");
@@ -368,6 +369,7 @@ fn account_router(state: Shared) -> Router {
 
 async fn serve(cfg: Config, db: Db, storage: String, mut guard: sqlx::PgConnection) -> Result<()> {
     oauth::activity::prepare(&db).await?;
+    objects::storage::prepare(&db).await?;
     let modules = modules::load(&cfg.module_dir)?;
     let listener = TcpListener::bind(cfg.bind).await?;
     let managed = manager::Manager::load(&cfg, &db).await?;
@@ -376,7 +378,7 @@ async fn serve(cfg: Config, db: Db, storage: String, mut guard: sqlx::PgConnecti
         "受管服务与 Wasm 模块 ID 冲突"
     );
     let (gateway, public, private, directory) = gateway::Gateway::bind(&cfg, &db).await?;
-    let objects = objects::Objects::load(&db, &storage, &managed.root)?;
+    let objects = objects::Objects::load(&db, &storage, &managed.root).await?;
     objects.gc(true).await?;
     let logs = journal::Journal::open(&db, &managed.views()).await?;
     logs.send(journal::Origin::host().line("host", reign_package::Level::Info, "Reign 已启动"));

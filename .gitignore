@@ -29,3 +29,9 @@ __pycache__/
 
 # Working design copies include private transport notes, maintained separately.
 /docs/design/
+
+# Private data from the bundled Compose stack
+/reign-data/
+.reign-setup.*
+**/rustfs/.reign-instance
+**/rustfs/objects/

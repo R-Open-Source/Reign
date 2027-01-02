@@ -36,7 +36,7 @@ fn page(app: &Shared, headers: &HeaderMap, error: Option<&str>) -> Response {
         .map(String::from)
         .unwrap_or_else(secret);
     let mut res = views::standalone("创建首位管理员", html! {
-        p.lead { "使用部署终端的设置码创建自己的管理账号。下一步可配置客户端地址。" }
+        p.lead { "使用部署终端的设置码创建自己的管理账号。随后可设置文件存储和客户端地址。" }
         @if let Some(text) = error { p.warning role="alert" { (text) } }
         form.stack.setup-form action="/admin/setup" method="post" {
             (views::csrf_input(&csrf(&nonce)))
@@ -145,7 +145,7 @@ pub(super) async fn create(
     audit::record(&mut tx, name, "reign", "account.login", "success", "").await?;
     tx.commit().await?;
     app.setup_pending.store(false, Ordering::Release);
-    let mut response = Redirect::to("/admin/connect?welcome=1").into_response();
+    let mut response = Redirect::to("/admin/storage?welcome=1").into_response();
     app.set_cookie(&mut response, "session", &session, SESSION_AGE);
     app.set_cookie(&mut response, "login", "", 0);
     Ok(response)

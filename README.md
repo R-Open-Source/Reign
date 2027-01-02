@@ -1,12 +1,12 @@
 # Reign
 
-R Open Source 的统一账号与服务端框架。部署一个 Reign 容器，在「服务中心」安装、更新和停用各软件的服务端。每个软件仍在自己的仓库发版。安装新版本无需改 Compose、增加业务端口或重启 Reign。
+R Open Source 的统一账号与服务端框架。部署一个 Reign 项目，使用配套的 PostgreSQL 17 和私有 RustFS，或接入已有基础设施。在「服务中心」安装、更新和停用各软件的服务端。每个软件仍在自己的仓库发版。安装新组件无需改 Compose、增加业务端口或重启 Reign。
 
-当前为预发布版 [0.5.2-pre.1](https://github.com/R-Open-Source/Reign/releases/tag/v0.5.2-pre.1)，使用 Rust、PostgreSQL、S3 和 Route/1。提供 Linux amd64 和 arm64 镜像构建。原生服务以受管进程运行，小型模块还可使用 Wasm。
+当前为预发布版 [0.5.3-pre.1](https://github.com/R-Open-Source/Reign/releases/tag/v0.5.3-pre.1)，使用 Rust、PostgreSQL、S3 和 Route/1。提供 Linux amd64 和 arm64 镜像构建。原生服务以受管进程运行，小型模块还可使用 Wasm。
 
 ## 私有部署
 
-全新的 PostgreSQL 账号库与状态卷会进入[首次设置](docs/deployment.md#首次启动)。部署者领取一次性设置码，在网页创建首位管理员，登录后到「连接客户端」保存公网或内网地址。支持扫码的产品可以[扫描二维码或粘贴整条链接](docs/native-login.md#扫码与粘贴链接)。通用码包含地址和根证书指纹。设备专属码先核对接收设备的公钥，再为该设备加密地址。
+全新的 PostgreSQL 账号库与状态卷会进入[首次设置](docs/deployment.md#首次启动)。部署者领取一次性设置码，在网页创建首位管理员，选择内置 RustFS 或外部 S3，再到「连接客户端」保存公网或内网地址。支持扫码的产品可以[扫描二维码或粘贴整条链接](docs/native-login.md#扫码与粘贴链接)。通用码包含地址和根证书指纹。设备专属码先核对接收设备的公钥，再为该设备加密地址。
 
 本版允许管理员为指定的短调用批准[QUIC 来源信息](docs/services.md#按操作申请-udp-来源)。Remote Server 可据此协助已配对的设备发现自己的 UDP 映射，沿用现有 Route 端口。其他服务默认不接收此信息。
 
@@ -21,19 +21,19 @@ Reign 默认只发布 Route 的 `8788/tcp` 和 `8788/udp`。自有客户端可�
                                       └─ 本机双向认证 Route ── 受管服务与独立 PostgreSQL 业务库
 ```
 
-**从 0.5.1 预发布版升级**时保留原 PostgreSQL、状态卷、账号和授权，更新 Reign 与 Portal 即可。已有授权将在下次连接或刷新时记录最近来源。既有 SQLite 实例请先阅读[离线迁移流程](docs/recovery.md#从-sqlite-离线迁移)。不要用旧卷执行 `init`，v1/v2 服务需按[统一接入规范 v3](docs/integration.md)改造并重新签名。
+**从 0.5 系列升级**时请保留原 PostgreSQL、状态卷、账号和授权，同时更新 Reign 和 Portal。已有数据库的实例可[单独增加 RustFS](docs/deployment.md#已有实例接入文件存储)。既有 SQLite 实例请先阅读[离线迁移流程](docs/recovery.md#从-sqlite-离线迁移)。不要用旧卷执行 `init`，v1/v2 服务需按[统一接入规范 v3](docs/integration.md)改造并重新签名。
 
 ### 1. 准备镜像和客户端
 
 [GHCR 预发布镜像](https://github.com/R-Open-Source/Reign/pkgs/container/reign) 同时包含 Linux amd64 和 arm64，Docker 自动选择架构。仓库中的 `compose.yaml` 默认固定版本。准备好配置后可直接拉取。
 
 ```sh
-docker pull ghcr.io/r-open-source/reign:0.5.2-pre.1
+docker pull ghcr.io/r-open-source/reign:0.5.3-pre.1
 # 使用本仓库的 Compose 时也可以直接执行
 docker compose pull reign
 ```
 
-滚动预览使用 `ghcr.io/r-open-source/reign:preview`。升级前请阅读[部署和迁移说明](docs/deployment.md)。预发布不推送 `latest`。本次 `0.5.2-pre.1` 离线包的 Compose 可在 `.env` 设置 `REIGN_IMAGE=ghcr.io/r-open-source/reign:0.5.2-pre.1` 来切换到镜像仓库。
+滚动预览使用 `ghcr.io/r-open-source/reign:preview`。升级前请阅读[部署和迁移说明](docs/deployment.md)。预发布不推送 `latest`。本次 `0.5.3-pre.1` 离线包的 Compose 可在 `.env` 设置 `REIGN_IMAGE=ghcr.io/r-open-source/reign:0.5.3-pre.1` 来切换到镜像仓库。
 
 **从源码构建**时只需克隆 Reign。Cargo 和 Docker 会按目标平台自动下载 [Route-SDK v1.0.0-pre.3](https://github.com/R-Open-Source/Route-SDK/releases/tag/v1.0.0-pre.3) 的静态库，验证 Ed25519 签名清单和文件哈希后链接。无需 GitHub 令牌或私有 Route 仓库权限。断网构建见[缓存与离线用法](docs/route-sdk.md)。
 
@@ -48,16 +48,21 @@ docker compose -f compose.yaml -f compose.build.yaml build
 cargo build --release --locked -p reign-portal -p reign-client -p reign-package --bins
 ```
 
-使用[预发布下载](https://github.com/R-Open-Source/Reign/releases/tag/v0.5.2-pre.1)中的离线包时，解压后进入包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录，执行 `docker load -i ../reign-0.5.2-pre.1-linux-amd64.tar`，ARM64 主机换用 `arm64`。本机可使用与设备匹配的预编译工具。下文的 `./target/release/` 路径换成工具包的 `./bin/` 即可。
+使用[预发布下载](https://github.com/R-Open-Source/Reign/releases/tag/v0.5.3-pre.1)中的离线包时，解压后进入包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录，执行 `docker load -i ../reign-0.5.3-pre.1-linux-amd64.tar`，ARM64 主机换用 `arm64`。本机可使用与设备匹配的预编译工具。下文的 `./target/release/` 路径换成工具包的 `./bin/` 即可。
 
 ### 2. 启动一个实例
 
-按[部署说明](docs/deployment.md)准备专用 PostgreSQL 账号库，并为使用文件的服务设置 S3 私有桶。部署者只需在主服务配置一次。示例的 Route 地址仅供本机访问，跨设备连接时调整 `REIGN_ROUTE_HOST`。
+新部署在仓库根目录或 Linux 包的 `deploy/` 运行下方命令。默认 Route 只绑定本机，局域网部署可追加 `--route-host 服务器内网IP`。
+
+```sh
+./reign-setup --data-dir /srv/reign-data
+```
+
+安装程序一次性准备 PostgreSQL 17、RustFS 私有桶和独立凭据。首次登录后可选择「内置 RustFS」并点击「验证并继续」。已有对象存储的部署可改用 `./reign-setup --storage external`，仅配套数据库，在管理页填写外部 S3 连接。目录与外部数据库的高级用法见[部署说明](docs/deployment.md#配套部署)。
 
 Reign 默认从 GitHub Releases 获取 Rift、Rime 和 Remote 的签名服务包，包含预发布版。管理员在「服务中心」核对版本与权限后批准安装或更新。Rime 需要配置 S3。其他发布者、自建目录和离线导入见[服务包发布规则](docs/services.md#github-自动发现)。完全离线运行时设置 `REIGN_GITHUB_CATALOG=0` 并留空 `REIGN_CATALOG_URL`。
 
 ```sh
-docker compose up -d --no-build --pull never --wait
 docker compose exec reign /reign health
 umask 077
 docker compose exec -T reign /reign portal-create workstation \
@@ -66,7 +71,7 @@ docker compose exec -T reign /reign setup-code
 ./target/release/reign-portal --profile workstation.portal
 ```
 
-打开 [本机设置页](http://localhost:8780/)，输入设置码，创建管理员并设置密码。设置码 15 分钟有效，重新领取立即作废旧码。已初始化的实例直接登录，升级后不需要重新设置。仍可在首次启动前单独执行 `docker compose run --rm --no-deps --pull never reign init admin` 进行命令行初始化。
+打开 [本机设置页](http://localhost:8780/)，输入设置码，创建管理员并设置密码。设置码 15 分钟有效，重新领取立即作废旧码。公共存储也可稍后在「服务中心 → 公共存储」中设置。已初始化的实例直接登录，升级后不需要重新设置。
 
 ### 3. 直接登录
 
@@ -91,6 +96,7 @@ REIGN_LINK=$(docker compose exec -T reign /reign route-info --address 127.0.0.1:
 | 我的账号 | 按授权查看设备类型、最近来源 IP、活动时间与权限，单独撤销授权、输入设备码、修改密码 |
 | 用户管理 | 创建账号、调整角色、停用和恢复用户 |
 | 服务中心 | 自动发现 GitHub 发布的兼容服务包，查看安装条件、导入签名包、批准权限、更新、回滚、停用和卸载 |
+| 公共存储 | 查看 PostgreSQL 和 TLS 状态，验证并启用内置 RustFS 或外部 S3，检查对象写入、回读和删除 |
 | 数据与配置 | 查看 PostgreSQL、S3 压缩前后用量和缓存占用，编辑类型化配置，创建和恢复服务备份 |
 | 日志中心 | 按服务、时间、级别和请求 ID 查日志，下载诊断包，调整保留策略 |
 | 审计记录 | 核对账号、授权和服务操作，按请求关联业务审计并导出 |

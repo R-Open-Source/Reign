@@ -360,3 +360,66 @@ nav a, .wrap .quiet { white-space: nowrap }
   .grant-meta dd { margin: 0; font-size: .88rem }
   .grant-meta code { font-size: .85rem }
 }
+
+/* Shared storage enrollment and diagnostics */
+.storage-required, .storage-heading, .store-actions, .store-footer {
+  display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
+}
+.storage-required { gap: 12px }
+.storage-required a { color: var(--blue) }
+.setup-progress {
+  display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px;
+  list-style: none; margin: -4px 0 24px; padding: 0; font-size: .9rem; color: var(--muted);
+}
+.setup-progress li { border-bottom: 3px solid var(--line); padding: 0 0 10px }
+.setup-progress li.done { border-color: #63aba0; color: #007366 }
+.setup-progress li.current { border-color: var(--blue); color: var(--blue); font-weight: 600 }
+.storage-icon {
+  flex: 0 0 46px; height: 46px; display: grid; place-items: center;
+  background: #edf4ff; color: var(--blue); border-radius: 11px;
+}
+.storage-heading h2 { margin: 0 0 2px }
+.storage-heading p { font-size: .9rem }
+.storage-heading .enabled::before {
+  display: inline-block; content: ''; width: 7px; height: 7px;
+  border-radius: 50%; margin: 0 7px 1px 0; background: currentColor;
+}
+.store-choice { position: relative; margin-top: 22px }
+.store-radio { position: absolute; overflow: hidden; clip-path: inset(50%); width: 1px; height: 1px; margin: 0; padding: 0 }
+.store-radio + label {
+  display: inline-block; padding: 8px 5px 11px; margin-right: 24px; color: var(--muted);
+  cursor: pointer; border-bottom: 3px solid transparent; margin-bottom: -1px;
+}
+.store-radio:checked + label { color: var(--blue); border-color: var(--blue) }
+.store-radio:focus-visible + label { outline: 3px solid #83baf9; outline-offset: 2px }
+.store-panel {
+  display: none; border-top: 1px solid var(--line); padding: 18px 0 0; gap: 15px; font-size: .93rem;
+}
+#use-builtin:checked ~ .builtin-store, #use-external:checked ~ .external-store { display: grid }
+.store-panel small { font-size: .85rem }
+.store-panel label + small { margin-top: -10px }
+.store-panel summary { font-size: .88rem; color: var(--blue) }
+.store-panel button { justify-self: start; margin-top: 3px }
+.store-pair, .storage-facts { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 20px }
+.storage-facts { grid-template-columns: 1.1fr 1fr 1fr; margin: 22px 0; padding-top: 18px; border-top: 1px solid var(--line) }
+.storage-facts .full { grid-column: 1 / -1 }
+.storage-facts dt { font-size: .86rem; color: var(--muted) }
+.storage-facts dd { font-size: .93rem; margin: 3px 0 0 }
+.storage-facts code { color: inherit }
+.store-note { font-size: .85rem; margin-top: 18px }
+.store-footer { justify-content: flex-end; margin-top: 20px }
+@media (max-width: 580px) {
+  .storage-heading, .store-actions { gap: 10px }
+  .storage-heading .grow { flex: 1 1 104px }
+  .storage-heading h2 { font-size: 1rem }
+  .storage-heading p { font-size: .82rem }
+  .storage-icon { flex-basis: 34px; height: 36px }
+  .storage-icon svg { width: 21px }
+  .store-radio + label { margin-right: 12px }
+  .store-pair, .storage-facts { grid-template-columns: minmax(0,1fr) }
+  .storage-facts div { display: grid; grid-template-columns: 5.5em minmax(0,1fr); gap: 6px; align-items: baseline }
+  .storage-facts dd { margin: 0 }
+  .setup-progress { font-size: .8rem; gap: 5px }
+  .storage-required { width: 100%; justify-content: space-between }
+  .store-panel button, .store-actions button { width: 100% }
+}
