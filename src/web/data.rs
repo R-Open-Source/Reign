@@ -235,7 +235,7 @@ async fn home(
             .or_else(|| views.values().find(|v| v.record.is_some()))
     };
     let Some(view) = selected else {
-        return Ok(shell(&admin,"数据与配置",html!{section.block{h2{"尚无服务数据"}p{"安装服务后，在此查看数据库、文件、配置和恢复点。"}p{a href="/admin/services"{"打开服务中心"}}}}).into_response());
+        return Ok(shell(&admin,"数据与配置",html!{section.block{h2{"尚无服务数据"}p{"安装服务后，在此查看数据库、文件、配置和恢复点。"}div.toolbox{a href="/admin/services"{"打开服务中心"}a href="/admin/storage"{"公共存储"}}}}).into_response());
     };
     let r = view.record.as_ref().unwrap();
     let m = &r.active.manifest;
@@ -289,6 +289,7 @@ async fn home(
             }
             a href=(format!("/admin/logs?service={id}")){"查看日志"}
             a href=(format!("/admin/audit?service={id}")){"查看审计"}
+            a href="/admin/storage"{"公共存储"}
         }
         @if query.notice.as_deref()==Some("deleted"){p.notice{"已删除指定备份。"}}
         @if let Some(msg)=&view.error{p.warning{(msg)}}

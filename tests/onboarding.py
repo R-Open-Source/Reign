@@ -128,7 +128,7 @@ def setup(run, lab, base, password):
             form, code=code, username=name, **e2e.Inputs(browser.call(route)).values
         )
         try:
-            return browser.call(route, v, 303) == "/admin/connect?welcome=1"
+            return browser.call(route, v, 303) == "/admin/storage?welcome=1"
         except AssertionError as error:
             # A losing request can arrive before, during, or after the commit.
             assert error.args[0][1] in (400, 404, 409)

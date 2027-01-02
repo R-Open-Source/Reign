@@ -135,9 +135,11 @@ impl Manager {
             sqlx::query_scalar("SELECT signed FROM service_catalog WHERE id=1")
                 .fetch_optional(&db.pool)
                 .await?;
-        let has_backups: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM service_backups)")
-            .fetch_one(&db.pool)
-            .await?;
+        let key_in_use: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM service_backups) OR EXISTS(SELECT FROM reign_storage)",
+        )
+        .fetch_one(&db.pool)
+        .await?;
         let catalog =
             bytes.and_then(|bytes| reign_package::Catalog::decode(&bytes, &cfg.publishers).ok());
         let mut slots = BTreeMap::new();
@@ -167,7 +169,7 @@ impl Manager {
                 },
             );
         }
-        let required = has_backups
+        let required = key_in_use
             || slots.values().any(|slot| {
                 slot.record.as_ref().is_some_and(|r| {
                     r.active.manifest.manifest_version == 3 && r.active.manifest.schema().is_some()

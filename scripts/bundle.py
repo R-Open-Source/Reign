@@ -91,8 +91,15 @@ def bundle(args, version, folder):
         )
         copy(image, folder / image.name)
         copy(ROOT / "docker/rootfs/POSTGRES-NOTICES", folder / "POSTGRES-NOTICES")
-        for name in ("compose.yaml", "compose.directory.yaml", "reign.toml", "plugins/.gitkeep"):
+        for name in (
+            "compose.yaml", "compose.directory.yaml", "compose.postgres.yaml", "compose.rustfs.yaml",
+            "reign.toml", "plugins/.gitkeep", "docker/bootstrap/pg_hba.conf",
+            "docker/bootstrap/postgres.sh", "docker/bootstrap/storage-keys.sh",
+            "docker/bootstrap/storage-init.sh",
+        ):
             copy(ROOT / name, folder / "deploy" / name)
+        for name in ("reign-setup", "docker/bootstrap/create-db.sh"):
+            copy(ROOT / name, folder / "deploy" / name, executable=True)
         # Offline bundles load reign:<version> directly from the enclosed
         # Docker archive. The repository's Compose file uses the GHCR tag.
         compose = folder / "deploy/compose.yaml"
@@ -135,13 +142,19 @@ def main():
         archive = Path(temp) / (name + ".tar.gz")
         with tarfile.open(archive, "w:gz", format=tarfile.USTAR_FORMAT) as out:
             for p in sorted(folder.rglob("*")):
-                if not p.is_file():
+                if not p.is_file() and not p.is_dir():
                     continue
                 info = out.gettarinfo(
                     str(p), (Path(name) / p.relative_to(folder)).as_posix()
                 )
                 info.uid = info.gid = 0
                 info.uname = info.gname = ""
+                if p.is_dir():
+                    # In particular the bind-mounted plugins directory must
+                    # be traversable by the non-root Reign container.
+                    info.mode = 0o755
+                    out.addfile(info)
+                    continue
                 with p.open("rb") as data:
                     out.addfile(info, data)
         dest = args.dist / archive.name

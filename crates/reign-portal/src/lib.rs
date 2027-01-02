@@ -98,6 +98,8 @@ endpoints! {
     GET "/resources.js" => "assets.resources",
     GET "/admin/setup" => "setup.form",
     POST "/admin/setup" => "setup.create",
+    GET "/admin/storage" => "storage.view",
+    POST "/admin/storage" => "storage.configure",
     GET "/admin/connect" => "connect.list",
     POST "/admin/connect" => "connect.change",
     POST "/admin/connect/invite" => "connect.invite",

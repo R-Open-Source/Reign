@@ -311,6 +311,14 @@ fn fetch_button(
     if let Some(item) = item
         && let Err(reason) = app.managed.validate(app, &item.info)
     {
+        if item.info.manifest.file_policy().files && app.objects.storage().is_none() {
+            return html! {
+                div.storage-required {
+                    span.inactive{"需要 S3 文件存储"}
+                    a.button href="/admin/storage"{"配置存储"}
+                }
+            };
+        }
         return html! {span.inactive{(reason)}};
     }
     html! {
@@ -351,6 +359,7 @@ fn dashboard(
             @if notice==Some("cooldown")&&github.is_some(){p.notice role="status"{"刚刚已请求检查，手动检查间隔为 15 分钟。"}}
             div.svcbar{
                 p.grow{strong{"Reign " (env!("CARGO_PKG_VERSION"))} " · " (reign_package::platform())}
+                a.button href="/admin/storage" {"公共存储"}
                 @if github.is_some() || app.cfg.catalog_url.is_some(){
                     form method="post" action="/admin/services/refresh"{(csrf_input(&s.csrf))button disabled[github.as_ref().is_some_and(|g| g.checking)]{"检查更新"}}
                 }

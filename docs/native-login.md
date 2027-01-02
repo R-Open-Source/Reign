@@ -1,6 +1,6 @@
 # 自有客户端的 Route 原生登录
 
-适用于 Reign 与 reign-client `v0.5.2-pre.1`。Rift、Rime、Remote 可以把登录页直接画在自己的窗口里。登录、刷新、撤销、身份查询和业务调用全程使用 Route。无需浏览器、WebView、Portal、回调端口、HTTPS 地址或公开域名。
+适用于 Reign 与 reign-client `v0.5.3-pre.1`。Rift、Rime、Remote 可以把登录页直接画在自己的窗口里。登录、刷新、撤销、身份查询和业务调用全程使用 Route。无需浏览器、WebView、Portal、回调端口、HTTPS 地址或公开域名。
 
 ## 扫码与粘贴链接
 
@@ -182,7 +182,7 @@ scopes = ["profile", "offline_access", "rime:read", "rime:write"]
 ```toml
 [dependencies]
 anyhow = "1"
-reign-client = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.2-pre.1", default-features = false }
+reign-client = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.3-pre.1", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

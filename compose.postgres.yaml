@@ -1,0 +1,47 @@
+# PostgreSQL 17 companion for new installations. No published database port.
+services:
+  database:
+    image: postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+    restart: unless-stopped
+    stop_grace_period: 60s
+    networks: [pg_private]
+    entrypoint: ["/bin/bash", "/etc/reign/postgres.sh"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD_FILE: /run/pg-owner/postgres.pass
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=peer"
+    volumes:
+      - postgres17:/var/lib/postgresql/data
+      - pg_owner:/run/pg-owner
+      - pg_client:/run/reign-db
+      - ./docker/bootstrap/postgres.sh:/etc/reign/postgres.sh:ro
+      - ./docker/bootstrap/create-db.sh:/docker-entrypoint-initdb.d/10-reign.sh:ro
+      - ./docker/bootstrap/pg_hba.conf:/etc/reign/pg_hba.conf:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      start_interval: 2s
+      retries: 6
+    logging:
+      driver: local
+  reign:
+    networks: [default, pg_private]
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      REIGN_DATABASE_URL_FILE: /run/reign-db/url
+      REIGN_BUNDLED_POSTGRES: "1"
+    volumes:
+      - pg_client:/run/reign-db:ro
+
+networks:
+  pg_private:
+    internal: true
+volumes:
+  postgres17:
+  pg_owner:
+  pg_client:

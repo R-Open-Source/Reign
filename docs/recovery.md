@@ -1,6 +1,6 @@
 # 数据、日志和恢复操作手册
 
-适用于 Reign v0.5.2-pre.1。登录管理设备的 `reign-portal` 并使用管理员账号。日常操作在本机浏览器完成，远程连接沿用 Route。整卷恢复由持有数据卷的管理员在停服后执行。
+适用于 Reign v0.5.3-pre.1。登录管理设备的 `reign-portal` 并使用管理员账号。日常操作在本机浏览器完成，远程连接沿用 Route。整卷恢复由持有数据卷的管理员在停服后执行。
 
 ## 选择恢复方式
 
@@ -52,6 +52,37 @@ docker compose up -d --no-build --pull never --wait
 `backup` 只写新目录。进程持有卷锁时拒绝离线操作。请确认备份与校验命令均返回零，并保存输出的摘要。中途失败时先查磁盘空间、目录属主、发布公钥和实例状态，再决定何时恢复原服务。散列校验能发现缺失和内容变化，不能证明备份来源，只使用可信备份。
 
 数据库使用 `pg_dump` 自定义归档，采用 Zstandard 级别 3。S3 对象按当前编码独立备份，恢复时在新的存储前缀内重新写入。卷外副本必须涵盖整个备份目录，单独保存 `/data` 或某一个数据库均不完整。恢复首先在临时主库中验证，再为每个业务库重新签发独立身份，使用单个恢复事务写入空目标库。需要足够的临时空间和创建库、角色的权限。
+
+## 配套存储的备份与恢复
+
+数据库和对象文件必须处于同一备份时间点。使用上面的整卷备份命令时只停止 Reign，保留 PostgreSQL 和 RustFS 运行。备份包含使用中的文件内容，**不会携带公共存储连接凭据或管理页的存储选择**。在目标端准备可写的存储桶并验证权限。
+
+如果备份整个宿主机，请一起保存部署目录、所有使用中的 Compose 文件、`docker/bootstrap/`、`accounts`、`postgres17`、`pg_owner`、`pg_client`、`rustfs_owner`、`rustfs_client` 和 `REIGN_DATA_DIR/rustfs/`。保留原权限和隐藏标记。做文件系统快照时应先停写并保证各卷一致。勿在仍有数据的实例执行 `docker compose down --volumes`。
+
+在全新目录、独立项目名、空数据库和新桶中恢复到内置存储时，先生成配置并启动配套服务。下面命令使用新目录的默认项目名。确认项目名不会命中原部署，并保留源实例的 `issuer`、端口配置和额外签名公钥。
+
+```sh
+./reign-setup --storage builtin --data-dir /srv/reign-restored --prepare-only
+docker compose up -d database storage-init
+docker compose wait storage-init
+docker compose up -d --wait database
+docker compose ps -a
+```
+
+确认 `storage-init` 和 `storage-keys` 均以 0 退出，数据库和 RustFS 健康。此时不要启动 Reign，也不要运行 `init`。以已核验的备份路径替换下方示例。
+
+```sh
+backup_root=/srv/backups/reign
+snapshot=reign-20261231T120000Z
+docker compose run --rm -T --no-deps -v "$backup_root:/backup:ro" \
+  reign verify-backup --input "/backup/$snapshot"
+docker compose run --rm -T --no-deps -v "$backup_root:/backup:ro" \
+  reign restore --input "/backup/$snapshot"
+docker compose up -d --wait reign
+docker compose exec -T reign /reign storage-check
+```
+
+恢复到外部 S3 时改用 `--storage external --prepare-only`，在部署端通过 `REIGN_S3_*` 或对应的 `_FILE` 注入目标端凭据，只需先启动数据库。旧 Portal 凭据、会话和授权不会恢复。重新签发入口，用管理员账号检查已安装组件、文件用量及代表性文件，确认恢复后再切换流量。
 
 ## 从 SQLite 离线迁移
 
