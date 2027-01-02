@@ -89,6 +89,7 @@ class Lab:
     def env(self):
         env = self.process_env.copy()
         env["REIGN_DATABASE_URL"] = self.url()
+        env["REIGN_GITHUB_CATALOG"] = "0"
         for k, v in os.environ.items():
             if k.startswith("REIGN_TEST_S3_"):
                 env[k.replace("REIGN_TEST_S3_", "REIGN_S3_")] = v

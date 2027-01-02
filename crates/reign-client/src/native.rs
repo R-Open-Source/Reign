@@ -187,6 +187,8 @@ pub struct Consent {
     pub permissions: Vec<Permission>,
     pub expires_in: u32,
     ticket: String,
+    #[serde(default)]
+    accepts_platform: bool,
 }
 pub struct NativeLogin {
     pub consent: Consent,
@@ -607,12 +609,14 @@ impl NativeLogin {
         )
         .await?;
         drop(password);
-        request(
-            &self.connection,
-            "login.exchange",
-            &serde_json::json!({"code":response.code,"verifier":self.verifier.secret()}),
-        )
-        .await
+        let mut exchange =
+            serde_json::json!({"code":response.code,"verifier":self.verifier.secret()});
+        // Old servers reject unknown fields. Only send the broad OS family
+        // when supported, never a hostname, unique identifier or IP address.
+        if self.consent.accepts_platform {
+            exchange["platform"] = std::env::consts::OS.into();
+        }
+        request(&self.connection, "login.exchange", &exchange).await
     }
     pub async fn cancel(self) -> Result<()> {
         let _: serde_json::Value =

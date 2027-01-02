@@ -51,7 +51,7 @@ impl Live {
     pub async fn start(app: &Shared, record: &Record, mode: resources::Mode) -> Result<Arc<Self>> {
         let root = app.managed.root.clone();
         let info = record.active.clone();
-        let keys = app.cfg.publishers.clone();
+        let keys = super::github::installed_keys(&app.cfg, &info);
         let program =
             tokio::task::spawn_blocking(move || store::program(&root, &info, &keys)).await??;
         let data_dir = store::data_path(&app.managed.root, record)?;

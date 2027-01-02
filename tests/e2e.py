@@ -229,7 +229,14 @@ def protocol(origin, password, local=None, lab=None):
             == "invalid_grant"
         )
     first = guest.call("/oauth/token", code)
-    assert guest.route(PROFILE, token=first["access_token"])["username"] == "admin"
+    page = admin.call("/")
+    assert "最近来源 IP" in page and "命令行" in page and "浏览器授权" in page
+    assert "Portal" in page and "授权时 IP" in page and "有效期至" in page
+    assert "Intl.DateTimeFormat" in admin.call("/account.js")
+    profile = guest.route(PROFILE, token=first["access_token"])
+    assert profile["username"] == "admin"
+    assert not {"platform", "last_ip", "origin_ip", "last_seen"}.intersection(profile)
+    assert "Route · " in admin.call("/")
     assert guest.call("/oauth/token", code, 400)["error"] == "invalid_grant"
     guest.route(PROFILE, status=401, token=first["access_token"])
     limited = admin.tokens("profile")
@@ -244,7 +251,17 @@ def protocol(origin, password, local=None, lab=None):
     )
 
     tokens = admin.tokens()
+    if lab:
+        # Simulate an existing pre-upgrade grant. A refresh must not invent
+        # an original IP or copy untrusted values from a request.
+        lab.query("UPDATE grants SET origin_ip=NULL,last_ip=NULL,last_seen=NULL,last_transport=NULL")
+        assert "等待下次连接" in admin.call("/")
     current = guest.call("/oauth/token", refresh(tokens))
+    if lab:
+        assert lab.query(
+            "SELECT count(*) FROM grants WHERE origin_ip IS NULL "
+            "AND host(last_ip)='127.0.0.1' AND last_seen IS NOT NULL AND last_transport='portal'"
+        ) == "1"
     assert current["refresh_token"] != tokens["refresh_token"]
     guest.route(PROFILE, token=tokens["access_token"], status=401)
     guest.route(PROFILE, token=current["access_token"])
@@ -295,6 +312,7 @@ def protocol(origin, password, local=None, lab=None):
             assert guest.call("/oauth/token", exchange, 400)["error"] == "access_denied"
         else:
             assert "access_token" in guest.call("/oauth/token", exchange)
+            assert "设备码登录" in admin.call("/")
         assert guest.call("/oauth/token", exchange, 400)["error"] == "expired_token"
     print(
         "device verification, single use, denial, pending and slow_down OK", flush=True
@@ -383,6 +401,11 @@ def protocol(origin, password, local=None, lab=None):
     member_csrf = member.login(username, other)
     signed = member.tokens()
     grant = Inputs(member.call("/")).values["grant"]
+    if lab:
+        lab.query("UPDATE grants SET last_ip='2001:db8::8' WHERE user_id=(SELECT id FROM users WHERE username='admin')")
+        assert "2001:db8::8" in admin.call("/")
+        assert "2001:db8::8" not in member.call("/")
+    assert grant not in admin.call("/")
     admin.call("/account/revoke", {"grant": grant, "csrf": csrf}, 303)
     guest.route(PROFILE, token=signed["access_token"])
     member.call("/account/revoke", {"grant": grant, "csrf": member_csrf}, 303)
@@ -506,6 +529,19 @@ scopes = ["profile"]
                 )
                 == "3"
             )
+            subprocess.run(
+                [ROOT / "target/debug/reign-client", "--server", address, "--tcp",
+                 "--fingerprint", pin, "--client-id", "native-only", "--username",
+                 "native-check", "--approve"],
+                cwd=tmp, text=True, input=password + "\n", check=True, capture_output=True, timeout=20,
+            )
+            expected = {"darwin": "macOS", "linux": "Linux"}[sys.platform]
+            assert lab.query(
+                "SELECT platform FROM grants WHERE client_id='native-only' AND login_method='native' "
+                "AND last_transport='tcp' AND origin_ip=last_ip AND host(origin_ip)='127.0.0.1' "
+                "AND last_seen IS NOT NULL"
+            ) == expected
+            print("Native platform and server-observed source on a single grant OK", flush=True)
             # Issue for this device only. No plaintext endpoint in the invitation.
             native = ROOT / "target/debug/reign-client"
             key, wrong = path / "device.key", path / "other.key"

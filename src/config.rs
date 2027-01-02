@@ -36,8 +36,15 @@ pub struct Config {
     pub publishers: Vec<String>,
     #[serde(default)]
     pub catalog_url: Option<String>,
+    #[serde(default = "github_default")]
+    pub github_catalog: bool,
+    #[serde(skip)]
+    pub github_proxy: Option<Url>,
 }
 
+fn github_default() -> bool {
+    true
+}
 pub use reign_package::{Client, valid_id};
 fn default_route() -> SocketAddr {
     "127.0.0.1:8788".parse().unwrap()
@@ -161,7 +168,18 @@ impl Config {
         {
             cfg.catalog_url = Some(v);
         }
+        if let Ok(v) = std::env::var("REIGN_GITHUB_CATALOG") {
+            cfg.github_catalog = match v.trim() {
+                "" => cfg.github_catalog,
+                "1" | "true" => true,
+                "0" | "false" => false,
+                _ => anyhow::bail!("REIGN_GITHUB_CATALOG 仅支持 1 或 0"),
+            };
+        }
         if let Some(s) = &cfg.catalog_url {
+            // A private mirror is an explicit choice of source. Never fall
+            // back to a public network if the configured mirror is down.
+            cfg.github_catalog = false;
             let url = Url::parse(s)?;
             ensure!(
                 !cfg.publishers.is_empty()
@@ -175,6 +193,23 @@ impl Config {
                             && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))),
                 "需配置公钥及可信 HTTPS 目录地址"
             );
+        }
+        if cfg.github_catalog
+            && let Ok(raw) = std::env::var("REIGN_GITHUB_PROXY")
+            && !raw.trim().is_empty()
+        {
+            let proxy = Url::parse(raw.trim()).context("GitHub 代理地址无效")?;
+            ensure!(
+                matches!(proxy.scheme(), "http" | "https")
+                    && proxy.host_str().is_some()
+                    && proxy.username().is_empty()
+                    && proxy.password().is_none()
+                    && proxy.path() == "/"
+                    && proxy.fragment().is_none()
+                    && proxy.query().is_none(),
+                "GitHub 代理仅支持 HTTP(S) 主机和端口"
+            );
+            cfg.github_proxy = Some(proxy);
         }
         Ok(cfg)
     }

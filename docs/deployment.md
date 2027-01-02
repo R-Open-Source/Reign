@@ -38,7 +38,7 @@ CREATE DATABASE reign OWNER reignops;
 
 ### 配置私有地址及软件发布者
 
-在可信的开发机或发布机上生成发布密钥。已有密钥时保留原来的密钥。发布私钥用于签服务包，和设备凭据、管理员密码都不同。
+安装 GitHub 目录里的 Rift、Rime 或 Remote 可直接使用 Reign 内置的分产品公钥。自行发布软件时，在可信的开发机或发布机上生成发布密钥。已有密钥时保留原来的密钥。发布私钥只保存在发布端。
 
 ```sh
 umask 077
@@ -47,7 +47,7 @@ mkdir -p "$HOME/.config/reign"
   > "$HOME/.config/reign/publisher.pub"
 ```
 
-在 Docker 主机部署目录创建 `.env`，将示例地址换为本机的私有地址，将最后一行的值换为 `publisher.pub` 的完整一行。只使用账号服务时可以暂不设置发布者。未经预先信任的原生包无法安装。
+在 Docker 主机部署目录创建 `.env`，将示例地址换为本机的私有地址。如需导入本地服务包、接入自建目录或信任其他产品，核对发布者身份后再填写 `publisher.pub` 的完整一行。
 
 ```dotenv
 REIGN_ROUTE_HOST=192.168.1.50
@@ -59,14 +59,14 @@ REIGN_S3_REGION=us-east-1
 REIGN_S3_BUCKET=reign-private
 REIGN_S3_ACCESS_KEY='替换为受限访问密钥ID'
 REIGN_S3_SECRET_KEY='替换为秘密访问密钥'
-REIGN_PUBLISHERS=替换为发布公钥
+# REIGN_PUBLISHERS=替换为发布公钥
 ```
 
 限制 `.env` 文件的读取权限。环境变量会出现在有权查看容器配置的工具中。生产可用 Compose secrets 或只读挂载，通过对应的 `_FILE` 变量传入数据库 URL 和 S3 配置。值和文件只选一种。文件路径是容器内的路径，UID 10001 需要读取权限。不要把密钥提交到仓库、服务清单或镜像。
 
 | 配置 | 默认值及说明 |
 | --- | --- |
-| `REIGN_IMAGE` | 仓库 Compose 默认 `ghcr.io/r-open-source/reign:0.5.1-pre.2`，离线包默认 `reign:0.5.1-pre.2` |
+| `REIGN_IMAGE` | 仓库 Compose 默认 `ghcr.io/r-open-source/reign:0.5.2-pre.1`，离线包默认 `reign:0.5.2-pre.1` |
 | `REIGN_DATABASE_URL` | 必填，或用 `REIGN_DATABASE_URL_FILE`。旧的 `REIGN_DATABASE` 已禁用 |
 | `REIGN_STATE_DIR` | 镜像内为 `/data`，持久保存卷标识、配置密钥、签名包、恢复点与工作区。原生运行也可在 `reign.toml` 配置 `state_dir` |
 | `REIGN_S3_ENDPOINT`、`REIGN_S3_BUCKET` | S3 根地址和预建桶名 |
@@ -78,30 +78,34 @@ REIGN_PUBLISHERS=替换为发布公钥
 | `REIGN_ROUTE_PORT` | `8788`，宿主机的 TCP 与 UDP 端口。设备入口使用相同的端口 |
 | `REIGN_PORT` | `8780`，浏览器设备的回环端口。不会发布为 Docker 主机端口 |
 | `REIGN_ISSUER` | 默认随 `REIGN_PORT` 生成 `http://localhost:<端口>`。私有入口保持这个格式。首次初始化 Route 身份后账号库绑定此值，变更前需规划账号及空间迁移 |
-| `REIGN_PUBLISHERS` | 可信 Ed25519 公钥，多个用英文逗号分隔，最多 16 个。移除公钥后依赖它的程序无法在下次启动时通过验证 |
-| `REIGN_CATALOG_URL` | 可选的已签名软件目录地址。外部源要求 HTTPS，回环 HTTP 只用于发行测试。不设置仍可在服务中心导入签名包 |
+| `REIGN_PUBLISHERS` | 额外信任的 Ed25519 公钥，多个用英文逗号分隔，最多 16 个。用于离线导入、自建目录及组织内其他产品。移除后，仅依赖该公钥的程序下次启动时将无法通过验证 |
+| `REIGN_GITHUB_CATALOG` | 默认开启。设为 `0` 关闭 GitHub 请求。原生部署也可在 `reign.toml` 顶层设置 `github_catalog = false` |
+| `REIGN_GITHUB_PROXY` | 可选的 GitHub 专用代理，例如 `http://proxy.example.net:7890`。仅允许 HTTP(S) 主机和端口。容器要能访问这个地址。仅影响公开仓库查询及服务包下载 |
+| `REIGN_CATALOG_URL` | 自建签名目录的完整 HTTPS 地址，回环 HTTP 只用于发行测试。配置后优先使用该目录，停止 GitHub 发现，手动点击「检查更新」同步 |
 | `REIGN_RUST_IMAGE` | 默认 `rust:1.100.1-alpine3.25` |
 
-服务包目录是可选的发布渠道。使用离线导入时，家里的 Reign 无需对外请求软件目录。应用数据、账号请求和管理操作到服务器均走 Route。
+**服务中心**在首位管理员创建后或后续启动时自动检查 GitHub，以后每 6 小时检查一次。下载、验签和缓存不会启动服务。管理员在「查看安装」或「更新至」中审核权限并确认后才会切换版本。未配置 S3、最低版本不符等情况会在页面上说明。网络不可用时 30 分钟后重试，最多沿用 7 天内已核验的包。缓存位于状态卷 `managed/github/`，每个服务和平台只保留一个包，每个包最多 96 MiB。
+
+公开目录只需要服务器能向 GitHub 发起 HTTPS 请求。无需 GitHub 令牌、外网入站端口或公开管理页面。客户端登录、应用数据和管理操作仍使用 Route。完全离线运行时设 `REIGN_GITHUB_CATALOG=0`，留空 `REIGN_CATALOG_URL`，通过 `REIGN_PUBLISHERS` 信任本地包。关闭发现后，已批准的服务仍可用原公钥在本机验签并启动。
 
 ### 获取镜像
 
-**在线拉取**时在包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录中执行。仓库的 Compose 已固定 GHCR 版本。使用离线包内的部署文件时，先在 `.env` 写入 `REIGN_IMAGE=ghcr.io/r-open-source/reign:0.5.1-pre.2`。
+**在线拉取**时在包含 `compose.yaml`、`reign.toml` 和 `plugins/` 的部署目录中执行。仓库的 Compose 已固定 GHCR 版本。使用离线包内的部署文件时，先在 `.env` 写入 `REIGN_IMAGE=ghcr.io/r-open-source/reign:0.5.2-pre.1`。
 
 ```sh
 docker compose pull reign
 docker compose config --images
 ```
 
-[GHCR 镜像](https://github.com/R-Open-Source/Reign/pkgs/container/reign) 同时支持 `linux/amd64` 和 `linux/arm64`。`0.5.1-pre.2` 与 `v0.5.1-pre.2` 指向同一个多架构索引。只有显式指定 `REIGN_IMAGE=ghcr.io/r-open-source/reign:preview` 才会在拉取时跟随预览版本。需要锁定镜像内容时使用 `ghcr.io/r-open-source/reign@sha256:<多架构索引摘要>`。预发布不更新 `latest`。
+[GHCR 镜像](https://github.com/R-Open-Source/Reign/pkgs/container/reign) 同时支持 `linux/amd64` 和 `linux/arm64`。`0.5.2-pre.1` 与 `v0.5.2-pre.1` 指向同一个多架构索引。只有显式指定 `REIGN_IMAGE=ghcr.io/r-open-source/reign:preview` 才会在拉取时跟随预览版本。需要锁定镜像内容时使用 `ghcr.io/r-open-source/reign@sha256:<多架构索引摘要>`。预发布不更新 `latest`。
 
 **离线导入**。解压对应架构的发行包后，使用包内的 `deploy/compose.yaml`。清除环境中指向其他镜像的 `REIGN_IMAGE` 覆盖项。
 
 ```sh
 sha256sum -c SHA256SUMS
 cd deploy
-docker load -i ../reign-0.5.1-pre.2-linux-amd64.tar
-# ARM64 主机使用 ../reign-0.5.1-pre.2-linux-arm64.tar
+docker load -i ../reign-0.5.2-pre.1-linux-amd64.tar
+# ARM64 主机使用 ../reign-0.5.2-pre.1-linux-arm64.tar
 ```
 
 ### 首次启动
@@ -128,7 +132,7 @@ docker compose exec -T reign /reign setup-code
 
 无浏览器部署可在**首次启动之前**使用 `docker compose run --rm --no-deps --pull never reign init admin` 并交互输入密码。已通过网页、命令行或恢复流程初始化的数据库不会重新开放设置页。忘记密码时使用 `docker compose exec reign /reign reset-password 管理员账号`，该账号的已有登录会被注销。更新旧实例时保留账号库、状态卷和管理设备的入口文件，替换服务端与 `reign-portal` 程序后直接登录。请勿删除数据卷以重新初始化。
 
-两种架构的离线镜像均标记为 `reign:0.5.1-pre.2`，同一台主机只导入所需架构。
+两种架构的离线镜像均标记为 `reign:0.5.2-pre.1`，同一台主机只导入所需架构。
 
 ### 在线可信目录
 
@@ -212,7 +216,7 @@ rustup target add wasm32-unknown-unknown
 REIGN_PACK="$PWD/target/release/reign-pack" python3 -B tests/services.py --browser
 
 docker compose -f compose.yaml -f compose.build.yaml build
-./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.1-pre.2
+./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.2-pre.1
 ./scripts/package.sh
 ```
 
@@ -223,7 +227,7 @@ work=$(mktemp -d)
 REIGN_PACK="$PWD/target/release/reign-pack" python3 -B tests/services.py \
   --build-for linux-amd64 --program target/x86_64-unknown-linux-musl/release/relay-lab \
   --releases "$work"
-REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.1-pre.2
+REIGN_TEST_PACKAGES="$work" ./scripts/test-image.sh ghcr.io/r-open-source/reign:0.5.2-pre.1
 ```
 
 可单独执行 `python3 -B tests/onboarding.py` 检查首次设置、重复提交、普通和设备专属链接、错误密钥及持久化。设置 `REIGN_BROWSER=1` 会额外运行 Playwright 浏览器检查。已安装 Pillow 和 zxing-cpp 时设置 `REIGN_DECODE_QR=1` 可独立解码两类 PNG，校验与复制链接一致。

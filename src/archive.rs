@@ -131,7 +131,11 @@ fn check_record(cfg: &Config, managed: &Path, r: &Record, platform: &str) -> Res
             "原生服务需要匹配的平台和 v3 签名包"
         );
         for desc in std::iter::once(&r.active).chain(r.previous.as_ref()) {
-            store::check_package(managed, desc, &cfg.publishers)?;
+            store::check_package(
+                managed,
+                desc,
+                &crate::manager::github::installed_keys(cfg, desc),
+            )?;
         }
     }
     if !r.settings.is_empty() {

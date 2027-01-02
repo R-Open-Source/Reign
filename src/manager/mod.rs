@@ -5,6 +5,7 @@
 //! for one supervisor lifetime. A staged binary never becomes a route by itself.
 pub(crate) mod backup;
 pub mod catalog;
+pub(crate) mod github;
 mod lifecycle;
 mod process;
 pub(crate) mod resources;
@@ -117,6 +118,7 @@ pub struct Manager {
     slots: RwLock<BTreeMap<String, Slot>>,
     pub staged: Mutex<HashMap<String, catalog::Staged>>,
     pub catalog: RwLock<Option<reign_package::Catalog>>,
+    pub github: github::Discovery,
     pub transfer: Semaphore,
     pub jobs: Arc<Semaphore>,
 }
@@ -185,6 +187,7 @@ impl Manager {
             slots: RwLock::new(slots),
             staged: Mutex::default(),
             catalog: RwLock::new(catalog),
+            github: github::Discovery::default(),
             transfer: Semaphore::new(1),
             jobs: Arc::new(Semaphore::new(4)),
         };

@@ -1,3 +1,4 @@
+pub(crate) mod activity;
 mod authorize;
 mod device;
 pub(crate) mod token;

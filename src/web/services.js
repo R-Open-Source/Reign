@@ -33,8 +33,8 @@ if (form) {
     }
   })
 }
-if (document.querySelector('#task-refresh')) {
+if (document.querySelector('#task-refresh, #catalog-refresh')) {
   setInterval(() => {
     if (!uploading && !document.hidden && !document.querySelector('details[open]')) location.reload()
-  }, 2000)
+  }, document.querySelector('#task-refresh') ? 2000 : 5000)
 }
