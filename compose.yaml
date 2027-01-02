@@ -1,6 +1,6 @@
 services:
   reign:
-    image: ${REIGN_IMAGE:-ghcr.io/r-open-source/reign:0.5.1-pre.2}
+    image: ${REIGN_IMAGE:-ghcr.io/r-open-source/reign:0.5.2-pre.1}
     init: true
     restart: unless-stopped
     stop_grace_period: 60s
@@ -12,6 +12,8 @@ services:
       REIGN_ROUTE_PORT: ${REIGN_ROUTE_PORT:-8788}
       REIGN_PUBLISHERS: ${REIGN_PUBLISHERS:-}
       REIGN_CATALOG_URL: ${REIGN_CATALOG_URL:-}
+      REIGN_GITHUB_CATALOG: ${REIGN_GITHUB_CATALOG:-}
+      REIGN_GITHUB_PROXY: ${REIGN_GITHUB_PROXY:-}
       REIGN_SERVICE_STARTUP_SECONDS: "${REIGN_SERVICE_STARTUP_SECONDS:-180}"
       REIGN_DATABASE_URL: ${REIGN_DATABASE_URL:-}
       REIGN_DATABASE_URL_FILE: ${REIGN_DATABASE_URL_FILE:-}

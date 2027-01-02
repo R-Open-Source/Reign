@@ -91,6 +91,7 @@ endpoints! {
     GET "/.well-known/oauth-authorization-server" => "discovery",
     GET "/health" => "health",
     GET "/style.css" => "assets.style",
+    GET "/account.js" => "assets.account",
     GET "/identity.svg" => "assets.identity",
     GET "/mark.svg" => "assets.mark",
     GET "/services.js" => "assets.services",

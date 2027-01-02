@@ -305,6 +305,9 @@ impl Manager {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {_=app.shutdown.cancelled()=>break,_=tick.tick()=>{}}
+            if app.cfg.github_catalog && !app.setup_pending.load(Ordering::Acquire) {
+                super::github::schedule(&app, false);
+            }
             let restart: Vec<_> = {
                 let mut slots = app.managed.slots.write().unwrap();
                 let now = Instant::now();

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 AyasukaRan. See ROUTE-EXCEPTION for the Route linking permission.
 
+use super::activity::{Origin, Source};
 use super::{DEVICE_GRANT, GRANT, INVALID, OAuthForm};
 use crate::{
     App, Shared,
@@ -10,7 +11,7 @@ use crate::{
 };
 use axum::{
     Form, Json,
-    extract::State,
+    extract::{ConnectInfo, Extension, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -48,14 +49,20 @@ impl Reply {
 }
 pub(super) async fn exchange(
     State(app): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    portal: Option<Extension<crate::gateway::portal::PortalRequest>>,
     form: OAuthForm<TokenRequest>,
 ) -> Result<Response> {
     let Form(req) = form.map_err(|_| INVALID)?;
+    let source = Source {
+        ip: peer.ip().to_canonical(),
+        transport: if portal.is_some() { "portal" } else { "local" },
+    };
     let mut tx = app.db.pool.begin().await?;
     let client = app.oauth_client(&req.client_id)?;
     let result = match req.grant_type.as_str() {
-        "authorization_code" => code(&mut tx, &app, &client, &req).await?,
-        DEVICE_GRANT if client.device_flow => device(&mut tx, &app, &client, &req).await?,
+        "authorization_code" => code(&mut tx, &app, &client, &req, source).await?,
+        DEVICE_GRANT if client.device_flow => device(&mut tx, &app, &client, &req, source).await?,
         DEVICE_GRANT => return Err(Error::OAuth("unauthorized_client")),
         "refresh_token" => {
             refresh(
@@ -64,6 +71,7 @@ pub(super) async fn exchange(
                 &client,
                 req.refresh_token.as_deref().ok_or(INVALID)?,
                 req.scope.as_deref(),
+                source,
             )
             .await?
         }
@@ -77,6 +85,7 @@ async fn code(
     app: &App,
     client: &Client,
     req: &TokenRequest,
+    source: Source,
 ) -> Result<Reply> {
     let hash = digest(req.code.as_deref().ok_or(INVALID)?);
     let redirect = req.redirect_uri.as_deref().ok_or(INVALID)?;
@@ -106,7 +115,12 @@ async fn code(
         return replay(tx, &id).await;
     }
     let id = secret();
-    let tokens = issue(tx, app, client, &user, &scope, &id).await?;
+    let origin = Origin {
+        source,
+        method: "code",
+        platform: None,
+    };
+    let tokens = issue(tx, app, client, &user, &scope, &id, origin).await?;
     sqlx::query("UPDATE codes SET grant_id=$1 WHERE hash=$2")
         .bind(id)
         .bind(hash)
@@ -119,6 +133,7 @@ async fn device(
     app: &App,
     client: &Client,
     req: &TokenRequest,
+    source: Source,
 ) -> Result<Reply> {
     let hash = digest(req.device_code.as_deref().ok_or(INVALID)?);
     let (user, scope, denied, early): (Option<String>, String, bool, bool) = sqlx::query_as(
@@ -153,8 +168,22 @@ async fn device(
     if denied {
         return Ok(Reply::Error("access_denied"));
     }
+    let origin = Origin {
+        source,
+        method: "device",
+        platform: None,
+    };
     Ok(Reply::Tokens(
-        issue(tx, app, client, &user.ok_or(GRANT)?, &scope, &secret()).await?,
+        issue(
+            tx,
+            app,
+            client,
+            &user.ok_or(GRANT)?,
+            &scope,
+            &secret(),
+            origin,
+        )
+        .await?,
     ))
 }
 async fn replay(tx: &mut PgConnection, id: &str) -> Result<Reply> {
@@ -174,6 +203,7 @@ pub(crate) async fn refresh(
     client: &Client,
     token: &str,
     scope: Option<&str>,
+    source: Source,
 ) -> Result<Reply> {
     let hash = digest(token);
     let (id,current,used):(String,String,bool)=sqlx::query_as(
@@ -194,8 +224,10 @@ pub(crate) async fn refresh(
         .bind(hash)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE grants SET access_hash=$1,access_expires=least(expires,floor(extract(epoch FROM now()))::bigint+$2) WHERE id=$3")
-        .bind(digest(&access)).bind(ACCESS_TTL).bind(&id).execute(&mut *tx).await?;
+    sqlx::query("UPDATE grants SET access_hash=$1,access_expires=least(expires,floor(extract(epoch FROM now()))::bigint+$2),
+        last_ip=$4::text::inet,last_transport=$5,last_seen=extract(epoch FROM statement_timestamp())::bigint WHERE id=$3")
+        .bind(digest(&access)).bind(ACCESS_TTL).bind(&id)
+        .bind(source.ip.to_string()).bind(source.transport).execute(&mut *tx).await?;
     Ok(Reply::Tokens(
         tokens(tx, &id, &current, access, true).await?,
     ))
@@ -207,15 +239,18 @@ pub(crate) async fn issue(
     user: &str,
     scope: &str,
     id: &str,
+    origin: Origin,
 ) -> Result<Value> {
     app.validate_scope(client, Some(scope))?;
     let offline = scope.split(' ').any(|s| s == "offline_access");
     let lifetime = if offline { REFRESH_TTL } else { ACCESS_TTL };
     let access = secret();
     let created = sqlx::query(
-        "INSERT INTO grants(id,user_id,client_id,scope,access_hash,access_expires,expires)
+        "INSERT INTO grants(id,user_id,client_id,scope,access_hash,access_expires,expires,
+            origin_ip,last_ip,last_transport,login_method,platform,last_seen)
         SELECT $1,id,$3,$4,$5,floor(extract(epoch FROM now()))::bigint+$6,
-        floor(extract(epoch FROM now()))::bigint+$7 FROM users WHERE id=$2 AND active FOR SHARE",
+        floor(extract(epoch FROM now()))::bigint+$7,$8::text::inet,$8::text::inet,$9,$10,$11,
+        extract(epoch FROM now())::bigint FROM users WHERE id=$2 AND active FOR SHARE",
     )
     .bind(id)
     .bind(user)
@@ -224,6 +259,10 @@ pub(crate) async fn issue(
     .bind(digest(&access))
     .bind(ACCESS_TTL)
     .bind(lifetime)
+    .bind(origin.source.ip.to_string())
+    .bind(origin.source.transport)
+    .bind(origin.method)
+    .bind(origin.platform)
     .execute(&mut *tx)
     .await?
     .rows_affected();

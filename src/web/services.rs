@@ -3,7 +3,7 @@ use crate::{
     App, Shared,
     auth::Session,
     error::{Error, Result},
-    manager::{Action, Manager, View, catalog},
+    manager::{Action, Manager, View, catalog, github},
 };
 use axum::{
     Form, Json, Router,
@@ -61,6 +61,14 @@ async fn refresh(
     Form(form): Form<super::Action>,
 ) -> Result<Redirect> {
     let admin = app.require(&headers, &form.csrf, true).await?;
+    if app.cfg.github_catalog {
+        let started = github::schedule(&app, true);
+        return Ok(Redirect::to(if started {
+            "/admin/services"
+        } else {
+            "/admin/services?notice=cooldown"
+        }));
+    }
     catalog::refresh(&app, admin).await?;
     Ok(Redirect::to("/admin/services?notice=refreshed"))
 }
@@ -200,7 +208,7 @@ async fn home(
         .collect::<sqlx::Result<Vec<_>>>()?;
     let catalog = app.managed.catalog.read().unwrap().clone();
     let mut releases = BTreeMap::<String, Entry>::new();
-    if let Some(list) = catalog.filter(catalog::current) {
+    if let Some(list) = catalog.filter(|c| app.cfg.catalog_url.is_some() && catalog::current(c)) {
         for e in list.releases {
             if e.platform == reign_package::platform()
                 && releases
@@ -293,7 +301,18 @@ fn review(s: &Session, d: &Description, old: Option<&View>, ticket: &str) -> Htm
         },
     )
 }
-fn fetch_button(s: &Session, e: &Entry, label: &str) -> Html {
+fn fetch_button(
+    app: &App,
+    s: &Session,
+    e: &Entry,
+    item: Option<&github::Item>,
+    label: &str,
+) -> Html {
+    if let Some(item) = item
+        && let Err(reason) = app.managed.validate(app, &item.info)
+    {
+        return html! {span.inactive{(reason)}};
+    }
     html! {
         form method="post" action="/admin/services/download"{
             (csrf_input(&s.csrf))
@@ -315,32 +334,57 @@ fn dashboard(
         .filter(|v| v.record.as_ref().is_some_and(|r| r.installed))
         .count();
     let busy = views.values().any(|v| v.task.is_some());
+    let github = app
+        .cfg
+        .github_catalog
+        .then(|| app.managed.github.snapshot());
+    if let Some(gh) = &github {
+        releases.extend(gh.items.iter().map(|(id, item)| (id.clone(), item.entry())));
+    }
+    let item = |id: &str| github.as_ref().and_then(|gh| gh.items.get(id));
     shell(
         s,
         "服务中心",
         html! {
             script defer src="/services.js"{}
-            @if notice==Some("refreshed"){p.notice role="status"{"服务目录已验证并更新。"}}
+            @if notice==Some("refreshed")&&app.cfg.catalog_url.is_some(){p.notice role="status"{"服务目录已验证并更新。"}}
+            @if notice==Some("cooldown")&&github.is_some(){p.notice role="status"{"刚刚已请求检查，手动检查间隔为 15 分钟。"}}
             div.svcbar{
                 p.grow{strong{"Reign " (env!("CARGO_PKG_VERSION"))} " · " (reign_package::platform())}
-                @if app.cfg.catalog_url.is_some(){
-                    form method="post" action="/admin/services/refresh"{(csrf_input(&s.csrf))button{"检查更新"}}
+                @if github.is_some() || app.cfg.catalog_url.is_some(){
+                    form method="post" action="/admin/services/refresh"{(csrf_input(&s.csrf))button disabled[github.as_ref().is_some_and(|g| g.checking)]{"检查更新"}}
                 }
                 @if !app.cfg.publishers.is_empty(){
                     form id="offline" {
                         (csrf_input(&s.csrf))
                         input type="file" id="bundle" accept=".reign" hidden;
-                        button.primary type="button" id="select-package"{"导入签名包"}
+                        button type="button" id="select-package"{"导入签名包"}
                     }
                 }
             }
-            @if app.cfg.publishers.is_empty(){
+            @if let Some(gh)=&github{
+                div.directory-status role="status" {
+                    strong{"GitHub · R-Open-Source"}
+                    @if gh.checking || gh.checked.is_none() {
+                        span.pending id="catalog-refresh"{"正在检查版本并验证签名…"}
+                    }@else if let Some(t)=gh.checked.and_then(|t|chrono::DateTime::from_timestamp(t,0)){
+                        span{"上次检查 "(t.format("%Y-%m-%d %H:%M UTC"))}
+                    }
+                    span{"每 6 小时检查 · 安装和更新需确认"}
+                }
+                @if !gh.errors.is_empty(){
+                    div.warning role="status" {
+                        @for (repo, reason) in &gh.errors{ div{(repo)" · "(reason)} }
+                        "可继续使用 7 天内已验证的缓存。稍后将自动重试。"
+                    }
+                }
+            }@else if app.cfg.publishers.is_empty(){
                 p.warning{"尚未配置信任的发布公钥。请在部署环境设置 REIGN_PUBLISHERS 后再安装原生服务。"}
             }
             p id="progress" role="status" {}
             section.block{
                 h2{"已安装（"(count)"）"}
-                @if count==0&&!busy{p.empty{"尚未安装独立服务。可从下方目录选择服务，或导入已签名的 .reign 文件。"}}
+                @if count==0&&!busy{p.empty{"尚未安装独立服务。" @if github.is_some()||app.cfg.catalog_url.is_some(){"可从下方选择服务并核对权限。"}}}
                 @for (id,v) in views{
                     @if let Some(r)=v.record.as_ref().filter(|r|r.installed){
                         @let m=&r.active.manifest;
@@ -353,6 +397,9 @@ fn dashboard(
                                     a href=(format!("/admin/data?service={id}")){"数据与配置"}
                                     a href=(format!("/admin/logs?service={id}")){"日志"}
                                     a href=(format!("/admin/audit?service={id}")){"审计"}
+                                    @if let Some(p)=item(id) {
+                                        a href=(p.releases_url()) target="_blank" rel="noreferrer noopener" {"发布记录"}
+                                    }
                                 }
                                 @if let Some(error)=&v.error{p.inactive{(error)}}
                             }
@@ -362,7 +409,7 @@ fn dashboard(
                             }@else{
                                 @if v.online {span.enabled{"运行中"}}@else if !r.enabled{span.inactive{"已停用"}}@else{span.inactive{"未就绪"}}
                                 @if let Some(update)=latest.filter(|e|e.release>m.release && e.release>=r.highest){
-                                    (fetch_button(s,&update,&format!("更新至 {}",update.release)))
+                                    (fetch_button(app,s,&update,item(id),&format!("更新至 {}",update.release)))
                                 }
                                 details.control{
                                     summary{"管理"}
@@ -388,12 +435,37 @@ fn dashboard(
             section.block{
                 h2{"可安装服务"}
                 @if releases.is_empty(){
-                    p.empty{@if app.cfg.catalog_url.is_none(){"未连接在线目录，可在部署时设置 REIGN_CATALOG_URL。"}@else{"没有其他可用服务。点击「检查更新」同步目录。"}}
+                    p.empty{
+                        @if let Some(gh)=&github{
+                            @if gh.checking || gh.checked.is_none(){"正在获取当前平台的服务包…"}
+                            @else if !gh.errors.is_empty(){"暂时没有其他已验证的服务包。"}
+                            @else{"当前平台没有其他可安装的服务。"}
+                        }@else if app.cfg.catalog_url.is_none(){
+                            "在线目录已关闭。" @if !app.cfg.publishers.is_empty(){"可从本机导入签名包。"}
+                        }
+                        @else{"没有其他可用服务。点击「检查更新」同步目录。"}
+                    }
                 }
                 @for release in releases.values(){
-                    div.row{
-                        div.grow{strong{(release.name)}small{(release.release)" · "(release.length.div_ceil(1024))" KiB"}}
-                        (fetch_button(s,release,"查看安装"))
+                    @let package=item(&release.id);
+                    div.row.service data-service=(release.id){
+                        div.grow{
+                            strong{(release.name)}
+                            small{(release.release)" · "(release.length.div_ceil(1024))" KiB"
+                                @if let Some(p)=package {
+                                    " · " span.enabled{"签名已验证"} " · "
+                                    a href=(p.releases_url()) target="_blank" rel="noreferrer noopener" {"发布记录"}
+                                }
+                            }
+                            @if let Some(p)=package{
+                                @let m=&p.info.manifest;
+                                small{"需要 Reign ≥ "(m.min_reign)
+                                    @if m.schema().is_some(){" · PostgreSQL"}
+                                    @if m.file_policy().files{" · S3"}
+                                }
+                            }
+                        }
+                        (fetch_button(app,s,release,package,"查看安装"))
                     }
                 }
             }

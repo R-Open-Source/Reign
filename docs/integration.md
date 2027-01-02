@@ -1,6 +1,6 @@
 # R Open Source 统一接入规范 v3
 
-适用 **Reign v0.5.1-pre.2** 和同标签的 `reign-service`、`reign-package`、`reign-client`。受管服务只加载 v3 签名包。Route 线协议与 C ABI 仍为 v1。旧版 SQLite 实例先[离线迁移](recovery.md#从-sqlite-离线迁移)，旧服务必须改造后重新签名。Wasm 模块保留[原有接口](modules.md)，数据由宿主写入 PostgreSQL。
+适用 **Reign v0.5.2-pre.1** 和同标签的 `reign-service`、`reign-package`、`reign-client`。受管服务只加载 v3 签名包。Route 线协议与 C ABI 仍为 v1。旧版 SQLite 实例先[离线迁移](recovery.md#从-sqlite-离线迁移)，旧服务必须改造后重新签名。Wasm 模块保留[原有接口](modules.md)，数据由宿主写入 PostgreSQL。
 
 ## 三个产品先改哪些地方
 
@@ -25,7 +25,7 @@
 
 ## 最小交付物
 
-每个软件在自己的仓库维护 `server/`。管理员只部署 Reign，在服务中心导入或从签名目录选取 `.reign` 包。安装服务不会新增 Docker 容器、公开端口或 Compose 配置项。
+每个软件在自己的仓库维护 `server/`。管理员只部署 Reign，在服务中心选取 GitHub 自动发现的 `.reign` 包并审核权限，也可以使用自建目录或离线导入。安装服务不会新增 Docker 容器、公开端口或 Compose 配置项。仓库名、标签、签名和制品文件名须符合[GitHub 自动发现规则](services.md#github-自动发现)。
 
 | 交付物 | 由软件仓库维护 | Reign 负责 |
 | --- | --- | --- |
@@ -45,7 +45,7 @@
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
-reign-service = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.1-pre.2" }
+reign-service = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.2-pre.1" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

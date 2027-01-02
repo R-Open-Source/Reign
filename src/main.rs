@@ -367,6 +367,7 @@ fn account_router(state: Shared) -> Router {
 }
 
 async fn serve(cfg: Config, db: Db, storage: String, mut guard: sqlx::PgConnection) -> Result<()> {
+    oauth::activity::prepare(&db).await?;
     let modules = modules::load(&cfg.module_dir)?;
     let listener = TcpListener::bind(cfg.bind).await?;
     let managed = manager::Manager::load(&cfg, &db).await?;

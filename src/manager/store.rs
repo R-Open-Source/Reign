@@ -9,7 +9,7 @@ use std::{
 
 pub fn prepare(root: &Path) -> Result<()> {
     for dir in [
-        "", "packages", "services", "staging", "logs", "cache", "backups", "work",
+        "", "packages", "services", "staging", "logs", "cache", "backups", "work", "github",
     ] {
         let path = root.join(dir);
         ensure!(!path.is_symlink(), "服务目录不能是符号链接");
@@ -39,6 +39,9 @@ pub fn write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 pub fn read_package(path: &Path, keys: &[String]) -> Result<Package> {
+    unpack(&read_bytes(path)?, keys)
+}
+pub(super) fn read_bytes(path: &Path) -> Result<Vec<u8>> {
     let meta = path.symlink_metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= MAX_PACKAGE as u64,
@@ -48,7 +51,8 @@ pub fn read_package(path: &Path, keys: &[String]) -> Result<Package> {
     fs::File::open(path)?
         .take((MAX_PACKAGE + 1) as u64)
         .read_to_end(&mut bytes)?;
-    unpack(&bytes, keys)
+    ensure!(bytes.len() <= MAX_PACKAGE, "制品超出大小限制");
+    Ok(bytes)
 }
 pub fn check_package(root: &Path, d: &Description, keys: &[String]) -> Result<Package> {
     ensure!(is_digest(&d.digest), "摘要格式无效");

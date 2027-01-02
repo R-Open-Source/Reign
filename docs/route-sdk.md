@@ -1,6 +1,6 @@
 # 从公开仓库构建 Reign
 
-Reign `0.5.1-pre.2` 使用 [Route-SDK v1.0.0-pre.3](https://github.com/R-Open-Source/Route-SDK/releases/tag/v1.0.0-pre.3)。构建机只需克隆 Reign。服务端、客户端、本机入口和受管服务使用同一套 C ABI v1。公开 Rust 绑定和头文件固定在 [vendor/route-sdk](../vendor/route-sdk)，对应的上游提交和发行地址见 [UPSTREAM](../vendor/route-sdk/UPSTREAM)。私有协议实现以静态库形式链接。
+Reign `0.5.2-pre.1` 使用 [Route-SDK v1.0.0-pre.3](https://github.com/R-Open-Source/Route-SDK/releases/tag/v1.0.0-pre.3)。构建机只需克隆 Reign。服务端、客户端、本机入口和受管服务使用同一套 C ABI v1。公开 Rust 绑定和头文件固定在 [vendor/route-sdk](../vendor/route-sdk)，对应的上游提交和发行地址见 [UPSTREAM](../vendor/route-sdk/UPSTREAM)。私有协议实现以静态库形式链接。
 
 ## 首次构建
 
@@ -45,7 +45,7 @@ ARM64 使用 `route-aarch64-unknown-linux-musl.gz`。缺少对应文件时会自
 
 ## 接入应用
 
-[Route 原生登录](native-login.md)由 `reign-client` 提供。PostgreSQL、S3 自动压缩、配置、日志和业务审计由 `reign-service` v0.5.1-pre.2 提供。接入时使用[服务 SDK 与清单 v3](integration.md)。这些能力复用当前的内部连接，不需要升级 Route C ABI，也不要求私有仓库访问权限。
+[Route 原生登录](native-login.md)由 `reign-client` 提供。PostgreSQL、S3 自动压缩、配置、日志和业务审计由 `reign-service` v0.5.2-pre.1 提供。接入时使用[服务 SDK 与清单 v3](integration.md)。这些能力复用当前的内部连接，不需要升级 Route C ABI，也不要求私有仓库访问权限。
 
 `reign_client::route` 和 `reign_service::route` 已导出配套的公开绑定。应用引用这些类型即可，不需要再添加对私有 SDK 的依赖。已有应用如果同时引入不同来源的 Route，会遇到重复链接或类型不匹配。迁移时去掉单独的旧依赖，例如在使用客户端 SDK 的模块中加入以下声明。
 

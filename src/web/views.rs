@@ -207,6 +207,102 @@ fn role(user: &User) -> &'static str {
     if user.admin { "管理员" } else { "成员" }
 }
 
+fn grant_time(at: i64) -> Html {
+    html! {
+        @if let Some(date)=chrono::DateTime::from_timestamp(at, 0){
+            time datetime=(date.to_rfc3339()){(date.format("%Y-%m-%d %H:%M UTC"))}
+        } @else {"未记录"}
+    }
+}
+
+fn grant_row(app: &App, session: &Session, grant: &Grant) -> Html {
+    let name = app
+        .client(&grant.client)
+        .map(|c| c.name)
+        .unwrap_or_else(|| grant.client.clone());
+    // The registered client tells us its form factor, not the physical
+    // device, model or OS. Older clients don't report an OS family.
+    let (kind, icon) = match grant.client.rsplit('-').next() {
+        Some("desktop") => (
+            "电脑",
+            "M4 4h16a1 1 0 0 1 1 1v11H3V5a1 1 0 0 1 1-1ZM2 19h20",
+        ),
+        Some("mobile" | "android" | "ios") => (
+            "手机或平板",
+            "M7 2h10a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1Zm4 17h2",
+        ),
+        Some("pico" | "vr") => (
+            "头显",
+            "M3 6h18l1 9a3 3 0 0 1-3 3h-3l-4-4-4 4H5a3 3 0 0 1-3-3L3 6Zm4 5v1m10-1v1",
+        ),
+        Some("cli") => ("命令行", "M2 4h20v16H2zM6 9l3 3-3 3m6 0h5"),
+        Some("web") => ("浏览器", "M2 4h20v16H2zM2 9h20M6 6.5h1"),
+        _ => (
+            "设备类型未知",
+            "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+        ),
+    };
+    let method = match grant.method.as_deref() {
+        Some("native") => "Route 原生登录",
+        Some("device") => "设备码登录",
+        Some("code") => "浏览器授权",
+        _ => "未记录",
+    };
+    let transport = match grant.transport.as_deref() {
+        Some("quic") => Some("Route · QUIC"),
+        Some("tcp") => Some("Route · TCP/TLS"),
+        Some("portal") => Some("Portal"),
+        Some("local") => Some("本机入口"),
+        _ => None,
+    };
+    html! {
+        article.grant {
+            div.grant-header {
+                span.grant-icon aria-hidden="true" {
+                    svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"{ path d=(icon) {} }
+                }
+                div.grow {
+                    strong{(name)}
+                    small{(kind) @if let Some(os)=&grant.platform {" · "(os)}}
+                }
+                form method="post" action="/account/revoke"{
+                    (csrf_input(&session.csrf))
+                    input type="hidden" name="grant" value=(grant.id);
+                    button.danger aria-label=(format!("撤销授权 · {name}")) {"撤销授权"}
+                }
+            }
+            dl.grant-meta {
+                div {
+                    dt{"最近来源 IP"}
+                    dd {
+                        @if let Some(ip)=&grant.last_ip { code{(ip)} }
+                        @else { span.missing{"等待下次连接"} }
+                    }
+                }
+                div {
+                    dt{"最近活动"}
+                    dd{
+                        @if let Some(last)=grant.last_seen {(grant_time(last))}
+                        @else {span.missing{"暂无记录"}}
+                    }
+                }
+                div{dt{"授权时间"} dd{(grant_time(grant.created))}}
+            }
+            details.grant-detail{
+                summary{"授权详情 · "(grant.scope.split_whitespace().count())" 项权限"}
+                dl.grant-meta {
+                    div{dt{"授权时 IP"} dd{@if let Some(ip)=&grant.origin_ip{code{(ip)}}@else{"未记录"}}}
+                    div{dt{"登录方式"} dd{(method)}}
+                    div{dt{"有效期至"} dd{(grant_time(grant.expires))}}
+                    @if let Some(path)=transport {div{dt{"最近连接"} dd{(path)}}}
+                    div{dt{"客户端 ID"} dd{code{(grant.client)}}}
+                }
+                (permissions(app,&grant.scope))
+            }
+        }
+    }
+}
+
 pub fn account(app: &App, session: &Session, grants: &[Grant]) -> Html {
     let user = &session.user;
     shell(
@@ -219,25 +315,16 @@ pub fn account(app: &App, session: &Session, grants: &[Grant]) -> Html {
                 a.button.primary href="/device" {"连接设备"}
             }
             section.block{
-                h2{"已授权的应用"}
+                div.grant-heading {
+                    h2{"已授权的应用"}
+                    @if !grants.is_empty() {small data-time-zone {"UTC 时间"}}
+                }
                 @if grants.is_empty(){
                     p.empty{"还没有已授权的应用。从客户端发起登录后，你可以在这里管理授权。"}
-                }
-                @for grant in grants{
-                    div.row{
-                        div.grow {
-                            strong{(app.client(&grant.client).map(|c|c.name).unwrap_or_else(||grant.client.clone()))}
-                            @if let Some(date)=chrono::DateTime::from_timestamp(grant.created,0){
-                                small{"授权于 "(date.format("%Y-%m-%d %H:%M UTC"))}
-                            }
-                            (permissions(app,&grant.scope))
-                        }
-                        form method="post" action="/account/revoke"{
-                            (csrf_input(&session.csrf))
-                            input type="hidden" name="grant" value=(grant.id);
-                            button.danger{"撤销授权"}
-                        }
-                    }
+                } @else {
+                    @for grant in grants{(grant_row(app,session,grant))}
+                    p.grant-note{"来源 IP 由 Reign 记录。通过 FRP 或 Portal 连接时，可能显示中转地址。"}
+                    script src="/account.js" defer {}
                 }
             }
             details.block{

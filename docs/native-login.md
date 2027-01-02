@@ -1,6 +1,6 @@
 # 自有客户端的 Route 原生登录
 
-适用于 Reign 与 reign-client `v0.5.1-pre.2`。Rift、Rime、Remote 可以把登录页直接画在自己的窗口里。登录、刷新、撤销、身份查询和业务调用全程使用 Route。无需浏览器、WebView、Portal、回调端口、HTTPS 地址或公开域名。
+适用于 Reign 与 reign-client `v0.5.2-pre.1`。Rift、Rime、Remote 可以把登录页直接画在自己的窗口里。登录、刷新、撤销、身份查询和业务调用全程使用 Route。无需浏览器、WebView、Portal、回调端口、HTTPS 地址或公开域名。
 
 ## 扫码与粘贴链接
 
@@ -166,12 +166,23 @@ scopes = ["profile", "offline_access", "rime:read", "rime:write"]
 
 `native_login` 默认关闭。只为受信任的自有应用开启，用户会在该应用内输入密码。公开客户端 ID 不能证明二进制来源。第三方继续使用[外部浏览器授权](oauth.md)，遵循 [RFC 8252](https://www.rfc-editor.org/rfc/rfc8252.html)。本流程是 Reign 自有的 Route 登录接口，OAuth 令牌端点没有密码授予模式。[RFC 9700 §2.4](https://www.rfc-editor.org/rfc/rfc9700.html#section-2.4)
 
+### 账号页的授权与设备信息
+
+「我的账号」按授权展示设备类型、最近来源 IP、最近活动和授权时间，展开可查看签发时 IP、登录方式、最近连接、有效期、客户端 ID 和权限。相同应用在不同时间登录的授权可逐条撤销。撤销授权不会删除产品自身的配对记录。
+
+- 类型取自注册的客户端 ID 后缀。`-desktop` 为电脑，`-android`、`-ios` 和 `-mobile` 为手机或平板，`-pico` 和 `-vr` 为头显，`-cli` 为命令行，`-web` 为浏览器。其他客户端显示设备类型未知。
+- `login.begin` 响应包含 `accepts_platform: true` 时，新 SDK 才会在 `login.exchange` 提交可选的 `platform`。服务端只识别 `windows`、`macos`、`linux`、`android`、`ios` 和 `freebsd`。平台由客户端报告，仅用于显示。接口不需要主机名、硬件序列号、设备唯一标识或客户端自填 IP。兼容未提供该字段的客户端和旧服务端。
+- 来源 IP 由 Reign 从连接中读取，不解析转发请求头。经 Portal、FRP 或其他中转时，可能显示中转地址。已有授权保留原授权时间，旧版缺失的签发 IP 显示未记录。下次成功刷新令牌、建立已认证连接或通过操作授权后更新最近来源。同一来源与传输方式的连续请求按分钟合并。
+- 首次和最近记录随授权一起保存。账号页只查询当前用户的授权，撤销和过期清理会一并删除。此信息不进入身份响应，也不改变服务的 `udp_source` 授权范围。
+
+### 客户端依赖
+
 客户端只依赖公开仓库。关闭默认特性后，无需链接浏览器启动器、HTTP 客户端和回调服务器。启用 `browser-oauth` 可显式保留旧的 `ReignClient` 接口。
 
 ```toml
 [dependencies]
 anyhow = "1"
-reign-client = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.1-pre.2", default-features = false }
+reign-client = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.2-pre.1", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

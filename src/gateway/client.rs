@@ -23,6 +23,7 @@ pub struct ClientHost {
     identity: Arc<Mutex<Option<Identity>>>,
     portal: Mutex<Option<String>>,
     native: std::sync::atomic::AtomicBool,
+    activity: crate::oauth::activity::Activity,
     close: route::CancellationToken,
 }
 impl ClientHost {
@@ -32,6 +33,7 @@ impl ClientHost {
             identity: Arc::default(),
             portal: Mutex::default(),
             native: Default::default(),
+            activity: Default::default(),
             close: route::CancellationToken::new(),
         }
     }
@@ -92,7 +94,7 @@ impl Host for ClientHost {
         }
         let raw = std::str::from_utf8(&credentials.proof).map_err(|_| Code::Unauthenticated)?;
         if credentials.scheme == native::SCHEME && previous.is_none() {
-            let login = native::authenticate(&self.app, peer.address.ip())?;
+            let login = native::authenticate(&self.app, peer)?;
             self.native
                 .store(true, std::sync::atomic::Ordering::Release);
             return Ok(login);
@@ -135,6 +137,7 @@ impl Host for ClientHost {
         if ttl == 0 {
             return Err(Code::Unauthenticated);
         }
+        self.activity.observe(&self.app.db, &user, peer).await;
         *self.identity.lock().unwrap() = Some(user.clone());
         let mut principal = Principal::new(binding, session, ttl);
         principal.claims = Some(Arc::new(user));
@@ -194,6 +197,9 @@ impl Host for ClientHost {
         } else {
             a = proxy::admit(&self.app, s, o, user, self.identity.clone()).await?;
         }
+        self.activity
+            .observe(&self.app.db, identity(s)?, &s.peer)
+            .await;
         Ok(a)
     }
 

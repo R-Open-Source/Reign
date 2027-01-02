@@ -25,6 +25,9 @@ use route::{Admission, Call, Code, Open, Principal, SessionInfo, Stream};
 use std::{io::IsTerminal, net::SocketAddr, sync::Arc};
 use tower::ServiceExt;
 
+#[derive(Clone, Copy)]
+pub(crate) struct PortalRequest;
+
 pub async fn create(
     cfg: &Config,
     db: &Db,
@@ -187,7 +190,8 @@ pub async fn dispatch(
         .method(ep.method)
         .uri(uri)
         .header(header::HOST, host)
-        .extension(ConnectInfo(call.session.peer.address));
+        .extension(ConnectInfo(call.session.peer.address))
+        .extension(PortalRequest);
     for (name, token) in [("session", input.session), ("login", input.login)] {
         if let Some(value) = token {
             if value.len() != 43

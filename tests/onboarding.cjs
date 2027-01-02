@@ -1,6 +1,8 @@
 // Invoked only by onboarding.py against a disposable PostgreSQL instance.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const {spawnSync} = require("node:child_process");
+const path = require("node:path");
 const {chromium} = require("playwright");
 
 const {origin, endpoint, password, code, publicKey} = JSON.parse(fs.readFileSync(0, "utf8"));
@@ -55,6 +57,7 @@ const opts = process.env.CHROMIUM_PATH ? {executablePath:process.env.CHROMIUM_PA
     await page.getByRole("button",{name:"保存并生成二维码"}).click();
     await page.locator("#server-link").waitFor();
     await layout("ordinary");
+    const server = await page.inputValue("#server-link");
     await verifyShare("server-link", "reign-server.png");
     await page.getByText("旧版客户端分开填写").click();
     assert.equal(await page.inputValue("#server-address"), endpoint);
@@ -68,6 +71,24 @@ const opts = process.env.CHROMIUM_PATH ? {executablePath:process.env.CHROMIUM_PA
     await verifyShare("device-link", "reign-device.png");
     await layout("dedicated");
     await page.getByRole("link",{name:"返回接入设置"}).click();
+    for (const transport of [[], ["--tcp"]]) {
+      const result = spawnSync(path.join(__dirname, "../target/debug/reign-client"),
+        ["--server", server, "--approve", "--username", "operator", ...transport],
+        {input:password+"\n",timeout:16000});
+      assert.equal(result.status, 0);
+    }
+    await page.goto(origin+"/");
+    const grants = page.locator(".grant");
+    assert.equal(await grants.count(), 2);
+    assert.match(await grants.first().innerText(), /最近来源 IP[\s\S]*127\.0\.0\.1/);
+    assert.ok(await grants.first().locator("time").first().getAttribute("title"));
+    await grants.first().locator("summary").click();
+    assert.match(await grants.first().innerText(), /Route 原生登录/);
+    await layout("grants");
+    await grants.first().getByRole("button",{name:/撤销授权/}).click();
+    await page.waitForFunction(() => document.querySelectorAll(".grant").length===1);
+    assert.equal(await grants.count(),1);
+    console.log("Two native authorizations, responsive activity details and individual revocation OK");
     await page.getByRole("button",{name:"退出登录"}).click();
     await page.locator("input[name=username]").waitFor();
     assert.deepEqual(issues, []);

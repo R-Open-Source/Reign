@@ -93,6 +93,15 @@ pub async fn download(app: &Shared, admin: &Session, digest: &str) -> Result<Str
         .transfer
         .try_acquire()
         .map_err(|_| Error::bad("已有下载或验签任务。"))?;
+    if app.cfg.github_catalog {
+        let (info, bytes) = app
+            .managed
+            .github
+            .package(&app.managed.root, digest)
+            .await
+            .map_err(|_| Error::bad("GitHub 服务包已变更、过期或校验失败，请重新检查更新。"))?;
+        return stage_verified(app, admin, info, bytes).await;
+    }
     let url = app
         .cfg
         .catalog_url
@@ -149,6 +158,15 @@ pub async fn stage(
         eprintln!("服务包校验失败 {e}");
         Error::bad("服务包未通过验证，请检查发布者签名、文件格式和客户端声明。")
     })?;
+    stage_verified(app, admin, info, bytes).await
+}
+
+async fn stage_verified(
+    app: &Shared,
+    admin: &Session,
+    info: Description,
+    bytes: Vec<u8>,
+) -> Result<String> {
     app.managed.validate(app, &info).map_err(|e| {
         eprintln!("准入失败 {e}");
         Error::bad("版本、平台、数据格式或应用归属不兼容。")

@@ -41,6 +41,15 @@ pub fn router() -> Router<Shared> {
             }),
         )
         .route("/", get(home))
+        .route(
+            "/account.js",
+            get(async || {
+                (
+                    [(CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("account.js"),
+                )
+            }),
+        )
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .route("/account/password", post(password))
@@ -265,25 +274,40 @@ pub struct Grant {
     client: String,
     scope: String,
     created: i64,
+    expires: i64,
+    origin_ip: Option<String>,
+    method: Option<String>,
+    platform: Option<String>,
+    last_ip: Option<String>,
+    transport: Option<String>,
+    last_seen: Option<i64>,
 }
 
 async fn home(State(app): State<Shared>, headers: HeaderMap) -> Result<Response> {
     let Some(session) = app.session(&headers).await? else {
         return Ok(Redirect::to("/login").into_response());
     };
-    let id = session.user.id.clone();
-    let rows:Vec<(String,String,String,i64)>=sqlx::query_as(
-        "SELECT id,client_id,scope,created FROM grants WHERE user_id=$1 AND expires>EXTRACT(EPOCH FROM now()) ORDER BY created DESC")
-        .bind(id).fetch_all(&app.db.pool).await?;
-    let grants: Vec<_> = rows
-        .into_iter()
-        .map(|(id, client, scope, created)| Grant {
-            id,
-            client,
-            scope,
-            created,
-        })
-        .collect();
+    use sqlx::Row;
+    let grants = sqlx::query(
+        "SELECT id,client_id,scope,created,expires,host(origin_ip) AS origin_ip,login_method,platform,
+                host(last_ip) AS last_ip,last_transport,last_seen
+           FROM grants WHERE user_id=$1 AND expires>EXTRACT(EPOCH FROM now())
+           ORDER BY coalesce(last_seen,created) DESC,created DESC,id")
+        .bind(&session.user.id)
+        .try_map(|row: sqlx::postgres::PgRow| Ok(Grant {
+            id: row.try_get("id")?,
+            client: row.try_get("client_id")?,
+            scope: row.try_get("scope")?,
+            created: row.try_get("created")?,
+            expires: row.try_get("expires")?,
+            origin_ip: row.try_get("origin_ip")?,
+            method: row.try_get("login_method")?,
+            platform: row.try_get("platform")?,
+            last_ip: row.try_get("last_ip")?,
+            transport: row.try_get("last_transport")?,
+            last_seen: row.try_get("last_seen")?,
+        }))
+        .fetch_all(&app.db.pool).await?;
     Ok(views::account(&app, &session, &grants).into_response())
 }
 

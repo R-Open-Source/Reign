@@ -8,13 +8,15 @@ use crate::{
     auth::{digest, equal, secret},
     config::Client,
     error::Error,
-    oauth::token,
+    oauth::{
+        activity::{Origin, Source, platform},
+        token,
+    },
 };
 use route::{Admission, Code, Open, Principal, SessionInfo, Stream};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
-    net::IpAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -23,7 +25,7 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit};
 pub const SCHEME: &str = "reign-login";
 pub const TTL: u64 = 180;
 pub struct Login {
-    ip: IpAddr,
+    source: Source,
     _permit: OwnedSemaphorePermit,
     state: Mutex<Step>,
 }
@@ -45,7 +47,9 @@ enum Step {
     Closed,
 }
 
-pub fn authenticate(app: &Shared, ip: IpAddr) -> route::Result<Principal> {
+pub fn authenticate(app: &Shared, peer: &route::Peer) -> route::Result<Principal> {
+    let source = Source::route(peer);
+    let ip = source.ip;
     if !app.limits.allow(format!("direct-open:{ip}"), 240, 60) {
         return Err(Code::Busy);
     }
@@ -56,7 +60,7 @@ pub fn authenticate(app: &Shared, ip: IpAddr) -> route::Result<Principal> {
         .map_err(|_| Code::Busy)?;
     let mut p = Principal::new(secret(), secret(), (TTL * 1000) as u32);
     p.claims = Some(Arc::new(Login {
-        ip,
+        source,
         _permit: permit,
         state: Mutex::new(Step::Start),
     }));
@@ -109,6 +113,7 @@ struct Approve {
 struct Exchange {
     code: String,
     verifier: String,
+    platform: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -170,7 +175,7 @@ impl Login {
                         json!({"id":id,"label":label})
                     })
                     .collect();
-                let reply = json!({"issuer":app.cfg.issuer,"client_id":client.id,"name":client.name,"permissions":names,"ticket":ticket,"expires_in":120});
+                let reply = json!({"issuer":app.cfg.issuer,"client_id":client.id,"name":client.name,"permissions":names,"ticket":ticket,"expires_in":120,"accepts_platform":true});
                 *state = Step::Consent(Pending {
                     client,
                     scope,
@@ -188,7 +193,7 @@ impl Login {
                     return Err(Code::Forbidden);
                 }
                 let (user, credential, _) = app
-                    .authenticate_password(self.ip, &req.username, req.password)
+                    .authenticate_password(self.source.ip, &req.username, req.password)
                     .await
                     .map_err(mapped)?
                     .ok_or(Code::Unauthenticated)?;
@@ -221,9 +226,15 @@ impl Login {
                 let name:String=sqlx::query_scalar("SELECT username FROM users WHERE id=$1 AND password_hash=$2 AND active FOR SHARE")
                     .bind(&user).bind(credential).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Code::Revoked)?;
                 still_allowed(app, &r)?;
-                let tokens = token::issue(&mut tx, app, &r.client, &user, &r.scope, &secret())
-                    .await
-                    .map_err(mapped)?;
+                let origin = Origin {
+                    source: self.source,
+                    method: "native",
+                    platform: platform(req.platform.as_deref()),
+                };
+                let tokens =
+                    token::issue(&mut tx, app, &r.client, &user, &r.scope, &secret(), origin)
+                        .await
+                        .map_err(mapped)?;
                 crate::audit::record(
                     &mut tx,
                     &name,
@@ -250,7 +261,7 @@ impl Login {
                     Ok(json!({"ok":true}))
                 } else {
                     let mut tx = app.db.pool.begin().await.map_err(db)?;
-                    let reply = token::refresh(&mut tx, app, &client, &r.token, None)
+                    let reply = token::refresh(&mut tx, app, &client, &r.token, None, self.source)
                         .await
                         .map_err(mapped)?;
                     tx.commit().await.map_err(db)?;
